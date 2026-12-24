@@ -1,0 +1,201 @@
+package se.hirt.searobots.sub.opus56;
+
+import se.hirt.searobots.api.SonarContact;
+import se.hirt.searobots.api.TerrainMap;
+import se.hirt.searobots.api.TorpedoController;
+import se.hirt.searobots.api.TorpedoInput;
+import se.hirt.searobots.api.TorpedoLaunchContext;
+import se.hirt.searobots.api.TorpedoOutput;
+import se.hirt.searobots.api.Vec3;
+
+/**
+ * Homing torpedo. It pings once a second, keeps separate tracks of the target and of the launching
+ * submarine (sonar cannot tell them apart), steers for the predicted collision point and hugs the
+ * terrain only when it has to. If a pass misses the contact fuse, the warhead is fired by hand at
+ * the closest point of approach.
+ */
+final class OpusTorpedo implements TorpedoController {
+
+	private static final double CRUISE = 22.8;
+	private static final double SURFACE_LIMIT = -4.0;
+	private static final double HALF_NOSE = 2.5;
+
+	private final TorpedoPilot pilot = new TorpedoPilot();
+	private final PlanarFilter target = new PlanarFilter(0.5);
+	private final AxisFilter targetZ = new AxisFilter(0.03);
+	private final PlanarFilter owner = new PlanarFilter(1.0);
+
+	private TerrainMap terrain;
+	private Mission mission;
+	private long launchTick = -1;
+	private long lastFixTick = -1;
+	private int fixes;
+	private double ownerZ;
+	private double previousMiss = Double.MAX_VALUE;
+
+	@Override
+	public void onLaunch(TorpedoLaunchContext context) {
+		terrain = context.terrain();
+		mission = Mission.decode(context.missionData());
+		if (mission == null) {
+			// No orders: assume a contact dead ahead.
+			Vec3 p = context.launchPosition();
+			double h = context.launchHeading();
+			mission = new Mission(Mission.Kind.HUNT, 0, p.x() + 1500 * Math.sin(h), p.y() + 1500 * Math.cos(h), p.z(), 0,
+					0, 800, p.x(), p.y(), p.z(), 0, 0);
+		}
+		double s = Math.max(5, mission.sigma());
+		target.init(mission.x(), mission.y(), mission.vx(), mission.vy(), s * s / 2, s * s / 2, 0, 9);
+		targetZ.init(mission.z(), 0, 25, 1.0);
+		owner.init(mission.ownX(), mission.ownY(), mission.ownVx(), mission.ownVy(), 25, 25, 0, 1);
+		ownerZ = mission.ownZ();
+	}
+
+	@Override
+	public void onTick(TorpedoInput input, TorpedoOutput output) {
+		double dt = input.deltaTimeSeconds();
+		if (launchTick < 0) {
+			launchTick = input.tick();
+			double age = mission.tick() > 0 ? Geo.clamp((launchTick - mission.tick()) * dt, 0, 60) : 0;
+			target.predict(age);
+			owner.predict(age);
+		}
+		target.predict(dt);
+		targetZ.predict(dt);
+		owner.predict(dt);
+
+		output.setThrottle(1.0);
+		output.activeSonarPing();
+		absorbEchoes(input);
+		hunt(input, output);
+	}
+
+	private void absorbEchoes(TorpedoInput input) {
+		Vec3 me = input.self().position();
+		for (SonarContact c : input.activeSonarReturns()) {
+			if (c.classification() == SonarContact.Classification.TORPEDO || !(c.range() > 0))
+				continue;
+			double z = Double.isFinite(c.estimatedDepth()) ? c.estimatedDepth() : target(me);
+			double flat = Math.sqrt(Math.max(1, c.range() * c.range() - Geo.sq(z - me.z())));
+			double x = me.x() + flat * Math.sin(c.bearing());
+			double y = me.y() + flat * Math.cos(c.bearing());
+			double sigmaR = Math.max(1.0, c.range() * 0.02);
+			double sigmaC = Math.max(0.5, flat * Math.max(c.bearingUncertainty(), 0.005));
+			double toOwner = owner.mahalanobis2(x, y, c.bearing(), sigmaR, sigmaC)
+					+ Geo.sq((z - ownerZ) / (15 + 0.02 * c.range()));
+			double toTarget = target.mahalanobis2(x, y, c.bearing(), sigmaR, sigmaC)
+					+ Geo.sq((z - targetZ.pos) / (targetZ.sigma() + 5 + 0.02 * c.range()));
+			if (toOwner < 25 && toOwner < toTarget) {
+				owner.fix(x, y, c.bearing(), sigmaR, sigmaC);
+				owner.limitSpeed(16);
+				ownerZ += 0.4 * (z - ownerZ);
+				continue;
+			}
+			if (fixes < 3 || toTarget < 60 || input.tick() - lastFixTick > 400) {
+				if (toTarget > 200) {
+					target.initPolar(x, y, 0, 0, c.bearing(), sigmaR, sigmaC, 6);
+					targetZ.init(z, 0, 0.02 * c.range() + 0.5, 1.0);
+				}
+				target.fix(x, y, c.bearing(), sigmaR, sigmaC);
+				target.limitSpeed(16.5);
+				targetZ.update(z, Math.max(0.6, 0.02 * c.range()));
+				targetZ.rate = Geo.clamp(targetZ.rate, -5, 5);
+				fixes++;
+				lastFixTick = input.tick();
+			}
+		}
+	}
+
+	private double target(Vec3 me) {
+		return Double.isFinite(targetZ.pos) ? targetZ.pos : me.z();
+	}
+
+	private void hunt(TorpedoInput input, TorpedoOutput output) {
+		var pose = input.self();
+		Vec3 me = pose.position();
+		Vec3 ground = input.groundVelocity();
+		Vec3 water = input.velocity().linear();
+		double driftX = ground.x() - water.x(), driftY = ground.y() - water.y();
+
+		// Collision point: the target moves on while we cover the remaining distance.
+		double tx = target.x, ty = target.y, tz = Math.min(targetZ.pos, -3);
+		double v = Math.max(input.speed(), CRUISE - 2);
+		double t = 0;
+		for (int i = 0; i < 6; i++) {
+			double ax = tx + (target.vx - driftX) * t - me.x();
+			double ay = ty + (target.vy - driftY) * t - me.y();
+			double az = tz + targetZ.rate * Math.min(t, 8) - me.z();
+			t = Math.min(200, Math.sqrt(ax * ax + ay * ay + az * az) / v);
+		}
+		double aimX = tx + (target.vx - driftX) * t;
+		double aimY = ty + (target.vy - driftY) * t;
+		double aimZ = Math.min(tz + targetZ.rate * Math.min(t, 8), -3);
+		output.publishTarget(aimX, aimY, aimZ);
+
+		double flat = Math.hypot(aimX - me.x(), aimY - me.y());
+		double heading = Geo.bearing(me.x(), me.y(), aimX, aimY);
+		double sink = ground.z() - input.speed() * Math.sin(pose.pitch());
+		double pitch = Math.atan2(aimZ - me.z() - sink * Math.min(t, 20), Math.max(flat, 5));
+		pitch = Geo.clamp(pitch, -0.8, 0.8);
+		pitch = Math.max(pitch, terrainPitch(me, pose.heading(), heading, flat, aimZ));
+		if (me.z() > SURFACE_LIMIT - 6)
+			pitch = Math.min(pitch, (SURFACE_LIMIT - me.z()) * 0.05);
+
+		pilot.steer(pose, input.velocity(), input.speed(), heading, pitch, output);
+		fireAtClosestApproach(input, output, me, ground);
+	}
+
+	/** Pitch needed to clear the ground ahead, both where we point and where we are turning to. */
+	private double terrainPitch(Vec3 me, double nose, double wanted, double flat, double aimZ) {
+		double need = -1;
+		double reach = Math.min(420, Math.max(60, flat));
+		for (double s = 6; s <= reach; s += 12) {
+			double h = nose + Geo.turn(nose, wanted) * Math.min(1, s / 200);
+			double floor = terrain.elevationAt(me.x() + Math.sin(h) * s, me.y() + Math.cos(h) * s);
+			// A target sitting near the bottom must still be reachable.
+			double clear = s > flat - 80 ? 4 : 10;
+			double rise = floor + clear - me.z();
+			if (rise > -s) {
+				need = Math.max(need, Math.atan2(rise, Math.max(4, s - 18)));
+			}
+		}
+		return Math.min(need, 0.95);
+	}
+
+	private void fireAtClosestApproach(TorpedoInput input, TorpedoOutput output, Vec3 me, Vec3 ground) {
+		if (fixes == 0 || input.tick() - launchTick < 250)
+			return;
+		double miss = hullDistance(me, input.self().heading(), input.self().pitch(), 0, ground);
+		if (miss < 34 && ownerDistance(me) > 90) {
+			double soon = hullDistance(me, input.self().heading(), input.self().pitch(), 0.1, ground);
+			if (soon > miss && miss >= previousMiss - 0.05 && miss > 4.5) {
+				output.detonate();
+			}
+		}
+		previousMiss = miss;
+	}
+
+	private double ownerDistance(Vec3 me) {
+		return Math.hypot(Math.hypot(owner.x - me.x(), owner.y - me.y()), ownerZ - me.z());
+	}
+
+	/** Estimated distance from our nose to the target's hull a moment from now. */
+	private double hullDistance(Vec3 me, double heading, double pitch, double ahead, Vec3 ground) {
+		double nx = me.x() + ground.x() * ahead + Math.sin(heading) * Math.cos(pitch) * HALF_NOSE;
+		double ny = me.y() + ground.y() * ahead + Math.cos(heading) * Math.cos(pitch) * HALF_NOSE;
+		double nz = me.z() + ground.z() * ahead + Math.sin(pitch) * HALF_NOSE;
+		double dx = nx - (target.x + target.vx * ahead);
+		double dy = ny - (target.y + target.vy * ahead);
+		double dz = nz - (targetZ.pos + targetZ.rate * ahead);
+		double v = target.speedOverGround();
+		double along = 0;
+		if (v > 1.5) {
+			double ux = target.vx / v, uy = target.vy / v;
+			along = Geo.clamp(dx * ux + dy * uy, -33, 33);
+			dx -= along * ux;
+			dy -= along * uy;
+		}
+		return Math.max(0, Math.sqrt(dx * dx + dy * dy + dz * dz) - 5);
+	}
+
+}

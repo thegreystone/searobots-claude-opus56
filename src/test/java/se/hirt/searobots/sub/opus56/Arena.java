@@ -1,0 +1,271 @@
+package se.hirt.searobots.sub.opus56;
+
+import se.hirt.searobots.api.*;
+import se.hirt.searobots.engine.*;
+
+import java.io.OutputStream;
+import java.io.PrintStream;
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.function.Supplier;
+
+/**
+ * Headless match runner for development. Records physical events only: positions, launches,
+ * detonations, damage and submarine status text. It never touches an opponent's torpedo orders,
+ * contact estimates or guidance diagnostics.
+ */
+public final class Arena {
+
+	static final class Torp {
+		int id, owner;
+		long born;
+		double range, aspect, offBow, closest = 1e9, ownSpeed, tgtSpeed, damage, fuel, lastX, lastY, lastZ;
+		String fate = "?";
+		long died;
+	}
+
+	record Result(int game, long seed, boolean swapped, String outcome, String reason, double secs, int hpA, int hpB,
+			int firedA, int firedB, long cpuA, List<Torp> torps, String log, String forfeit) {
+	}
+
+	static Supplier<SubmarineController> factory(String spec) {
+		String cls = spec.contains(":") ? spec.substring(0, spec.indexOf(':')) : spec;
+		String arg = spec.contains(":") ? spec.substring(spec.indexOf(':') + 1) : null;
+		if (cls.equals("self"))
+			cls = "se.hirt.searobots.sub.opus56.OpusSubmarine";
+		if (!cls.contains(".") && Set.of("claude", "codex", "gemini", "default").contains(cls)) {
+			var r = ControllerLoader.resolve(cls);
+			return () -> r.factory().get();
+		}
+		final String name = cls.contains(".") ? cls : "se.hirt.searobots.sub.opus56." + cls;
+		return () -> {
+			try {
+				var c = Class.forName(name);
+				if (arg != null) {
+					var k = c.getDeclaredConstructor(String.class);
+					k.setAccessible(true);
+					return (SubmarineController) k.newInstance(arg);
+				}
+				var k = c.getDeclaredConstructor();
+				k.setAccessible(true);
+				return (SubmarineController) k.newInstance();
+			} catch (ReflectiveOperationException e) {
+				throw new IllegalStateException(e);
+			}
+		};
+	}
+
+	static Result play(Supplier<SubmarineController> fa, Supplier<SubmarineController> fb, int game, long seed,
+			int minutes, double traceEvery) {
+		boolean swap = game % 2 == 0;
+		int ia = swap ? 1 : 0, ib = 1 - ia;
+		var cfg = MatchConfig.withDefaults(seed).withMatchDurationTicks(minutes * 60 * 50);
+		var world = new WorldGenerator().generate(cfg);
+		var sim = new SimulationLoop();
+		sim.setSpeedMultiplier(1e9);
+		sim.setControllerLimits(SimulationLoop.ControllerLimits.leagueDefaults());
+		var a = fa.get();
+		var b = fb.get();
+		var log = new StringBuilder();
+		var torps = new LinkedHashMap<Integer, Torp>();
+		int[] hp = {1000, 1000};
+		String[] status = {"", ""};
+		int step = traceEvery > 0 ? Math.max(1, (int) (traceEvery * 50)) : 0;
+		sim.run(world, swap ? List.of(b, a) : List.of(a, b),
+				List.of(VehicleConfig.submarine(), VehicleConfig.submarine()), new SimulationListener() {
+					@Override
+					public void onTick(long tick, List<SubmarineSnapshot> subs, List<TorpedoSnapshot> live) {
+						for (var t : live) {
+							var me = subs.get(t.ownerId());
+							var foe = subs.get(1 - t.ownerId());
+							var tp = t.pose().position();
+							var rec = torps.get(t.id());
+							if (rec == null) {
+								rec = new Torp();
+								rec.id = t.id();
+								rec.owner = t.ownerId() == ia ? 0 : 1;
+								rec.born = tick;
+								rec.range = me.pose().position().distanceTo(foe.pose().position());
+								double brg = Geo.bearing(foe.pose().position().x(), foe.pose().position().y(),
+										me.pose().position().x(), me.pose().position().y());
+								rec.aspect = Math.toDegrees(Math.abs(Geo.turn(foe.pose().heading(), brg)));
+								rec.offBow = Math.toDegrees(Math.abs(Geo.turn(me.pose().heading(), Geo.wrap(brg + Math.PI))));
+								rec.ownSpeed = me.speed();
+								rec.tgtSpeed = foe.speed();
+								torps.put(t.id(), rec);
+								if (step > 0)
+									log.append(String.format(Locale.ROOT, "%7.1f LAUNCH %s #%d range=%.0f aspect=%.0f offbow=%.0f%n",
+											tick / 50.0, rec.owner == 0 ? "A" : "B", t.id(), rec.range, rec.aspect, rec.offBow));
+							}
+							double d = foe.hp() > 0 || rec.damage > 0 ? HullGeometry.bowDistanceToHull(t, foe) : 1e9;
+							rec.closest = Math.min(rec.closest, d);
+							rec.fuel = t.fuelRemaining();
+							rec.lastX = tp.x();
+							rec.lastY = tp.y();
+							rec.lastZ = tp.z();
+							rec.died = tick;
+							if (!t.alive()) {
+								rec.fate = t.detonated() ? "BOOM" : "LOST";
+								double own = HullGeometry.bowDistanceToHull(t, me);
+								if (step > 0)
+									log.append(String.format(Locale.ROOT,
+											"%7.1f %s %s #%d foeHull=%.1f ownHull=%.0f fuel=%.0f floorGap=%.0f%n", tick / 50.0,
+											rec.fate, rec.owner == 0 ? "A" : "B", t.id(), d, own, t.fuelRemaining(),
+											tp.z() - world.terrain().elevationAt(tp.x(), tp.y())));
+							}
+						}
+						for (int i = 0; i < 2; i++) {
+							var s = subs.get(i);
+							int h = s.hp();
+							if (h != hp[i]) {
+								int lost = hp[i] - h;
+								// Attribute to a torpedo that went off this tick, if any.
+								for (var t : live) {
+									if (!t.alive() && t.detonated() && t.ownerId() != i && lost > 15)
+										torps.get(t.id()).damage += lost;
+								}
+								if (step > 0 && lost > 0)
+									log.append(String.format(Locale.ROOT, "%7.1f DAMAGE %s -%d -> %d%n", tick / 50.0,
+											i == ia ? "A" : "B", lost, h));
+								hp[i] = h;
+							}
+							if (step > 0 && !Objects.equals(s.status(), status[i]) && s.hp() > 0) {
+								String key = s.status() == null ? "" : s.status().replaceAll("[0-9.:-]+", "");
+								String old = status[i] == null ? "" : status[i].replaceAll("[0-9.:-]+", "");
+								if (!key.equals(old))
+									log.append(String.format(Locale.ROOT, "%7.1f STATUS %s %s%n", tick / 50.0,
+											i == ia ? "A" : "B", s.status()));
+								status[i] = s.status();
+							}
+							if (step > 0 && s.pingRequested())
+								log.append(String.format(Locale.ROOT, "%7.1f PING %s%n", tick / 50.0, i == ia ? "A" : "B"));
+						}
+						if (step > 0 && tick % step == 0) {
+							var sa = subs.get(ia);
+							var sb = subs.get(ib);
+							var pa = sa.pose().position();
+							var pb = sb.pose().position();
+							log.append(String.format(Locale.ROOT,
+									"%7.1f A(%.0f,%.0f,%.0f h%.0f v%.1f SL%.0f hp%d) B(%.0f,%.0f,%.0f h%.0f v%.1f SL%.0f hp%d) d=%.0f",
+									tick / 50.0, pa.x(), pa.y(), pa.z(), Math.toDegrees(sa.pose().heading()), sa.speed(),
+									sa.sourceLevelDb(), sa.hp(), pb.x(), pb.y(), pb.z(), Math.toDegrees(sb.pose().heading()),
+									sb.speed(), sb.sourceLevelDb(), sb.hp(), pa.distanceTo(pb)));
+							for (var t : live) {
+								var foe = subs.get(1 - t.ownerId());
+								log.append(String.format(Locale.ROOT, " %s%d:%.0f/%.0f", t.ownerId() == ia ? "a" : "b",
+										t.id() - 1000, HullGeometry.bowDistanceToHull(t, foe), t.speed()));
+							}
+							log.append('\n');
+						}
+					}
+
+					@Override
+					public void onMatchEnd() {
+					}
+				});
+		var o = sim.matchOutcome();
+		if (o == null)
+			throw new IllegalStateException("no outcome");
+		var ra = o.controllers().get(ia);
+		var rb = o.controllers().get(ib);
+		boolean la = ra.hp() > 0 && !ra.forfeited(), lb = rb.hp() > 0 && !rb.forfeited();
+		String outcome = la && !lb ? "WIN" : lb && !la ? "LOSS" : "DRAW";
+		String reason = ra.forfeited() || rb.forfeited() ? "FORFEIT" : la && lb ? "TIMEOUT" : !la && !lb ? "MUTUAL" : "KILL";
+		String forf = (ra.forfeited() ? "A:" + ra.forfeitReason() : "") + (rb.forfeited() ? "B:" + rb.forfeitReason() : "");
+		return new Result(game, seed, swap, outcome, reason, o.tick() / 50.0, ra.hp(), rb.hp(), ra.torpedoesFired(),
+				rb.torpedoesFired(), ra.cpuNanos() / 1_000_000, List.copyOf(torps.values()), log.toString(), forf);
+	}
+
+	public static void main(String[] args) throws Exception {
+		var opt = new HashMap<String, String>();
+		for (int i = 0; i + 1 < args.length; i += 2)
+			opt.put(args[i].replaceFirst("^--", ""), args[i + 1]);
+		String a = opt.getOrDefault("a", "self");
+		String[] bs = opt.getOrDefault("b", "claude,codex,gemini").split(",");
+		int games = Integer.parseInt(opt.getOrDefault("games", "24"));
+		long master = Long.parseLong(opt.getOrDefault("seed", "1"));
+		int threads = Integer.parseInt(opt.getOrDefault("threads", "22"));
+		int minutes = Integer.parseInt(opt.getOrDefault("minutes", "120"));
+		int only = Integer.parseInt(opt.getOrDefault("game", "0"));
+		double trace = Double.parseDouble(opt.getOrDefault("trace", only > 0 ? "10" : "0"));
+		boolean quiet = opt.containsKey("brief");
+		String dir = opt.get("logs");
+		PrintStream real = System.out;
+		System.setOut(new PrintStream(OutputStream.nullOutputStream()));
+		var pool = Executors.newFixedThreadPool(threads);
+		int tw = 0, tl = 0, td = 0;
+		var all = new LinkedHashMap<String, List<Future<Result>>>();
+		for (String b : bs) {
+			var rng = new Random(master);
+			var fs = new ArrayList<Future<Result>>();
+			for (int g = 1; g <= games; g++) {
+				long seed = rng.nextLong();
+				if (only > 0 && g != only)
+					continue;
+				int gg = g;
+				fs.add(pool.submit(() -> play(factory(a), factory(b), gg, seed, minutes, dir != null && trace == 0 ? 10 : trace)));
+			}
+			all.put(b, fs);
+		}
+		for (var e : all.entrySet()) {
+			int w = 0, l = 0, d = 0;
+			long cpu = 0;
+			double secs = 0;
+			int[] shots = new int[2], hits = new int[2], cripple = new int[2];
+			var bad = new StringBuilder();
+			for (var f : e.getValue()) {
+				var r = f.get();
+				switch (r.outcome) {
+				case "WIN" -> w++;
+				case "LOSS" -> l++;
+				default -> d++;
+				}
+				cpu = Math.max(cpu, r.cpuA);
+				secs += r.secs;
+				for (var t : r.torps) {
+					shots[t.owner]++;
+					if (t.damage > 100)
+						hits[t.owner]++;
+					if (t.damage > 700)
+						cripple[t.owner]++;
+				}
+				if (!r.outcome.equals("WIN") || !r.forfeit.isEmpty())
+					bad.append(String.format(Locale.ROOT, "   g%d %s/%s %.0fs hp %d/%d torps %d/%d %s%n", r.game, r.outcome,
+							r.reason, r.secs, r.hpA, r.hpB, r.firedA, r.firedB, r.forfeit));
+				if (only > 0)
+					real.print(r.log);
+				if (dir != null) {
+					Files.createDirectories(Path.of(dir));
+					var sb = new StringBuilder(r.log);
+					for (var t : r.torps)
+						sb.append(String.format(Locale.ROOT,
+								"TORP %s #%d t=%.0f range=%.0f aspect=%.0f offbow=%.0f vOwn=%.1f vTgt=%.1f closest=%.1f dmg=%.0f fuel=%.0f %s%n",
+								t.owner == 0 ? "A" : "B", t.id, t.born / 50.0, t.range, t.aspect, t.offBow, t.ownSpeed,
+								t.tgtSpeed, t.closest, t.damage, t.fuel, t.fate));
+					sb.append(String.format(Locale.ROOT, "RESULT %s %s %.0fs hp %d/%d%n", r.outcome, r.reason, r.secs, r.hpA, r.hpB));
+					Files.writeString(Path.of(dir, String.format("%s-g%02d-%s.log", e.getKey().replace(':', '_'), r.game, r.outcome)),
+							sb.toString());
+				}
+			}
+			int n = e.getValue().size();
+			real.printf(Locale.ROOT,
+					"%-10s W%d L%d D%d (%.0f%%) avg %.0fs | A shots/g %.1f hit %d%% cripple %d%% | B shots/g %.1f hit %d%% cripple %d%% | cpuMax %dms%n",
+					e.getKey(), w, l, d, 100.0 * w / n, secs / n, (double) shots[0] / n, pct(hits[0], shots[0]),
+					pct(cripple[0], shots[0]), (double) shots[1] / n, pct(hits[1], shots[1]), pct(cripple[1], shots[1]), cpu);
+			if (!quiet)
+				real.print(bad);
+			tw += w;
+			tl += l;
+			td += d;
+		}
+		if (bs.length > 1)
+			real.printf(Locale.ROOT, "TOTAL W%d L%d D%d  score %.1f%%%n", tw, tl, td,
+					100.0 * (tw + 0.5 * td) / Math.max(1, tw + tl + td));
+		pool.shutdown();
+	}
+
+	private static int pct(int a, int b) {
+		return b == 0 ? 0 : 100 * a / b;
+	}
+}
