@@ -20,6 +20,7 @@ final class TargetTracker {
 	private long lastBearingUpdate = Long.MIN_VALUE / 2;
 	private double lastBearing = Double.NaN;
 	private double lastExcess;
+	private SonarContact claimed;
 
 	void update(SubmarineInput in) {
 		long tick = in.tick();
@@ -31,10 +32,19 @@ final class TargetTracker {
 			depth.rate *= 1 - 0.05 * dt;
 			depth.pos = Geo.clamp(depth.pos, -520, -5);
 		}
+		claimed = null;
 		for (SonarContact c : in.activeSonarReturns()) {
-			if (c.classification() != SonarContact.Classification.TORPEDO && c.range() > 0)
-				absorbEcho(c, me, tick);
+			if (c.classification() == SonarContact.Classification.SUBMARINE && c.range() > 0 && plausible(c, me, tick))
+				claimed = c;
 		}
+		// A faint echo may be a torpedo; take it for the submarine only where we expect one.
+		for (SonarContact c : in.activeSonarReturns()) {
+			if (claimed == null && c.classification() == SonarContact.Classification.UNKNOWN && c.range() > 0
+					&& plausible(c, me, tick))
+				claimed = c;
+		}
+		if (claimed != null)
+			absorbEcho(claimed, me, tick);
 		for (SonarContact c : in.sonarContacts()) {
 			if (c.classification() == SonarContact.Classification.TORPEDO)
 				continue;
@@ -44,6 +54,21 @@ final class TargetTracker {
 				continue;
 			absorbBearing(c, me, tick, in);
 		}
+	}
+
+	/** Could the target have got from where we last placed it to this echo? */
+	private boolean plausible(SonarContact c, Vec3 me, long tick) {
+		double since = secondsSincePing(tick);
+		if (!valid || !ranged || since > 90 && c.classification() == SonarContact.Classification.SUBMARINE)
+			return true;
+		double x = me.x() + c.range() * Math.sin(c.bearing()), y = me.y() + c.range() * Math.cos(c.bearing());
+		double off = Math.hypot(x - plane.x, y - plane.y);
+		return off < 150 + 0.06 * c.range() + 14 * Math.min(since, 60);
+	}
+
+	/** True if this tick's echo was taken to be the submarine. */
+	boolean claimed(SonarContact c) {
+		return c == claimed;
 	}
 
 	private void absorbEcho(SonarContact c, Vec3 me, long tick) {

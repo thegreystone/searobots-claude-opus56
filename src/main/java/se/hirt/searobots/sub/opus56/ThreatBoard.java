@@ -9,8 +9,9 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Tracks every torpedo in the water, ours and theirs. Sonar does not say who fired a torpedo, so a
- * new contact is ours only if it shows up dead ahead just when one of our own tubes has cleared.
+ * Tracks every torpedo in the water, ours and theirs. Sonar does not say who fired a torpedo, but we
+ * know when and where we fired and how our own torpedoes steer, so each of ours is dead-reckoned
+ * from its launch and claims the contacts that fit. Whatever is left over is hostile.
  */
 final class ThreatBoard {
 
@@ -27,6 +28,8 @@ final class ThreatBoard {
 		/** Pings in a row that found nothing where this torpedo should be. */
 		private int missed;
 		private boolean matched;
+		/** Course and speed of one of our own, as we expect its guidance to steer it. */
+		private double course, speed;
 
 		Track(boolean own, long born) {
 			this.own = own;
@@ -47,12 +50,16 @@ final class ThreatBoard {
 	/** Enemy torpedoes we lost contact with but which may still be running. */
 	private final List<Track> ghosts = new ArrayList<>();
 	private long pingTick = -1;
-	private final List<Long> pendingOwn = new ArrayList<>();
 	private int enemyLaunches;
 
 	/** Tell the board that we ordered a launch this tick. */
-	void ownLaunch(long tick) {
-		pendingOwn.add(tick);
+	void ownLaunch(long tick, Vec3 me, double heading, double ownSpeed) {
+		var t = new Track(true, tick);
+		t.course = heading;
+		t.speed = ownSpeed;
+		t.plane.init(me.x() + 40 * Math.sin(heading), me.y() + 40 * Math.cos(heading), 0, 0, 100, 100, 0, 4);
+		t.depth.init(me.z(), 0, 8, 2);
+		tracks.add(t);
 	}
 
 	/** Tell the board that a ping went out this tick. */
@@ -83,7 +90,7 @@ final class ThreatBoard {
 	}
 
 	int ownRunning() {
-		int n = pendingOwn.size();
+		int n = 0;
 		for (Track t : tracks) {
 			if (t.own)
 				n++;
@@ -98,6 +105,8 @@ final class ThreatBoard {
 		Vec3 me = self.pose().position();
 		for (Track t : tracks) {
 			t.matched = false;
+			if (t.own)
+				steerOwn(t, target, tick, dt);
 			t.plane.predict(dt);
 			t.depth.predict(dt);
 			t.depth.pos = Geo.clamp(t.depth.pos, -600, 0);
@@ -108,8 +117,7 @@ final class ThreatBoard {
 			removeNearest(me.x() + e.rangeMetres() * Math.sin(e.bearing()),
 					me.y() + e.rangeMetres() * Math.cos(e.bearing()), e.ownTorpedo());
 		associatePassive(in, target, me, tick);
-		associateActive(in, me, tick);
-		pendingOwn.removeIf(t -> tick - t > 400);
+		associateActive(in, target, me, tick);
 		if (pingTick >= 0 && tick - pingTick == 5) {
 			for (Track t : tracks) {
 				if (t.lastPing < pingTick)
@@ -119,8 +127,8 @@ final class ThreatBoard {
 		tracks.removeIf(t -> {
 			if (t.fuelLeft(tick) < -15)
 				return true;
-			boolean lost = tick - t.lastHeard > (t.own ? 500 : 1000) && (t.own || t.missed > 5);
-			if (lost && !t.own)
+			boolean lost = !t.own && tick - t.lastHeard > 1000 && t.missed > 5;
+			if (lost)
 				ghosts.add(t);
 			return lost;
 		});
@@ -143,6 +151,28 @@ final class ThreatBoard {
 		}
 	}
 
+	/** Moves the expected course of one of our own torpedoes towards the target. */
+	private static void steerOwn(Track t, TargetTracker target, long tick, double dt) {
+		double age = (tick - t.born) / 50.0;
+		if (age > 3) {
+			t.speed += (3.97 - 0.0075 * t.speed * t.speed) * dt;
+			if (target.valid()) {
+				double dx = target.plane.x - t.plane.x, dy = target.plane.y - t.plane.y;
+				double lead = Math.hypot(dx, dy) / 23;
+				double turn = Geo.turn(t.course, Math.atan2(dx + target.plane.vx * lead, dy + target.plane.vy * lead));
+				double top = 0.115 * Math.min(1, (age - 3) / 12);
+				t.course = Geo.wrap(t.course + Geo.clamp(turn * 0.5, -top, top) * dt);
+			}
+		}
+		t.plane.vx = t.speed * Math.sin(t.course);
+		t.plane.vy = t.speed * Math.cos(t.course);
+	}
+
+	/** How far one of our own may be from where we think it is. */
+	private static double slack(Track t, long tick) {
+		return 70 + 7 * Math.min(60, (tick - t.lastHeard) / 50.0);
+	}
+
 	/** Without fresh echoes, assume an enemy torpedo runs straight at us at full speed. */
 	private static void chase(Track t, Vec3 me) {
 		double b = Math.atan2(me.x() - t.plane.x, me.y() - t.plane.y);
@@ -162,15 +192,15 @@ final class ThreatBoard {
 					continue;
 				double d = Math.max(20, Math.hypot(t.plane.x - me.x(), t.plane.y - me.y()));
 				double e = Math.abs(Geo.turn(Geo.bearing(me.x(), me.y(), t.plane.x, t.plane.y), c.bearing()));
-				double gate = 0.12 + 4 * c.bearingUncertainty() + Math.min(1.5, 60 / d)
-						+ Math.min(0.6, 0.04 * (tick - t.lastHeard) / 50.0);
+				double gate = 0.12 + 4 * c.bearingUncertainty() + Math.min(1.5, (t.own ? slack(t, tick) : 60) / d)
+						+ (t.own ? 0 : Math.min(0.6, 0.04 * (tick - t.lastHeard) / 50.0));
 				if (e < gate && e < bestError) {
 					best = t;
 					bestError = e;
 				}
 			}
 			if (best == null) {
-				best = create(c, self.pose().heading(), target, me, tick);
+				best = create(c, target, me, tick);
 				tracks.add(best);
 			}
 			best.matched = true;
@@ -182,23 +212,9 @@ final class ThreatBoard {
 		}
 	}
 
-	private Track create(SonarContact c, double heading, TargetTracker target, Vec3 me, long tick) {
-		boolean own = false;
-		for (int i = 0; i < pendingOwn.size(); i++) {
-			long age = tick - pendingOwn.get(i);
-			if (age >= 120 && age <= 260 && Math.abs(Geo.turn(heading, c.bearing())) < 0.6) {
-				own = true;
-				pendingOwn.remove(i);
-				break;
-			}
-		}
-		Track t = new Track(own, tick);
+	private Track create(SonarContact c, TargetTracker target, Vec3 me, long tick) {
+		Track t = new Track(false, tick);
 		double s = Math.sin(c.bearing()), k = Math.cos(c.bearing());
-		if (own) {
-			t.plane.initPolar(me.x() + 45 * s, me.y() + 45 * k, 18 * s, 18 * k, c.bearing(), 15, 5, 8);
-			t.depth.init(me.z(), 0, 5, 2);
-			return t;
-		}
 		double range = 1500, sigma = 700;
 		if (target.valid() && Math.abs(Geo.turn(c.bearing(), Geo.bearing(me.x(), me.y(), target.plane.x, target.plane.y))) < 0.5) {
 			range = Math.max(150, target.distance(me) - 40);
@@ -211,19 +227,19 @@ final class ThreatBoard {
 		return t;
 	}
 
-	private record Echo(double x, double y, double z, double bearing, double range, double flat, double sr, double sc) {
+	private record Echo(double x, double y, double z, boolean sure, double bearing, double range, double flat, double sr, double sc) {
 	}
 
 	/** Matches the echoes of one ping to tracks, best pairs first, never two echoes to one track. */
-	private void associateActive(SubmarineInput in, Vec3 me, long tick) {
+	private void associateActive(SubmarineInput in, TargetTracker target, Vec3 me, long tick) {
 		var echoes = new ArrayList<Echo>();
 		for (SonarContact c : in.activeSonarReturns()) {
-			if (c.classification() != SonarContact.Classification.TORPEDO || !(c.range() > 0))
+			if (c.classification() == SonarContact.Classification.SUBMARINE || !(c.range() > 0) || target.claimed(c))
 				continue;
 			double z = Double.isFinite(c.estimatedDepth()) ? c.estimatedDepth() : me.z();
 			double flat = Math.sqrt(Math.max(1, c.range() * c.range() - Geo.sq(z - me.z())));
 			echoes.add(new Echo(me.x() + flat * Math.sin(c.bearing()), me.y() + flat * Math.cos(c.bearing()), z,
-					c.bearing(), c.range(), flat, Math.max(1, 0.022 * c.range()), Math.max(1, flat * 0.007)));
+					c.classification() == SonarContact.Classification.TORPEDO, c.bearing(), c.range(), flat, Math.max(1, 0.022 * c.range()), Math.max(1, flat * 0.007)));
 		}
 		var free = new ArrayList<>(tracks);
 		while (!echoes.isEmpty()) {
@@ -232,7 +248,8 @@ final class ThreatBoard {
 			double bestScore = 80;
 			for (Echo e : echoes) {
 				for (Track t : free) {
-					double m = t.plane.mahalanobis2(e.x, e.y, e.bearing, e.sr + 10, e.sc + 8);
+					double wide = t.own ? slack(t, tick) / 5 : 0;
+					double m = t.plane.mahalanobis2(e.x, e.y, e.bearing, e.sr + 10 + wide, e.sc + 8 + wide);
 					if (m < bestScore) {
 						bestScore = m;
 						best = t;
@@ -247,7 +264,7 @@ final class ThreatBoard {
 			absorb(best, echo, tick);
 		}
 		for (Echo e : echoes) {
-			if (nearOwn(e.x, e.y) || e.flat < 180 && !pendingOwn.isEmpty())
+			if (!e.sure || nearOwn(e.x, e.y, tick))
 				continue;
 			// Our own noise can mask a distant torpedo from passive sonar; an echo is proof enough.
 			var t = new Track(false, tick);
@@ -270,9 +287,9 @@ final class ThreatBoard {
 		t.missed = 0;
 	}
 
-	private boolean nearOwn(double x, double y) {
+	private boolean nearOwn(double x, double y, long tick) {
 		for (Track t : tracks) {
-			if (t.own && Math.hypot(t.plane.x - x, t.plane.y - y) < 250)
+			if (t.own && Math.hypot(t.plane.x - x, t.plane.y - y) < slack(t, tick))
 				return true;
 		}
 		return false;

@@ -12,3 +12,5 @@ build() { ( cd $SR && rm -rf target/snap/${1:-dev} && mkdir -p target/snap/${1:-
 run() { local s=$1 m=$2; shift 2; ( cd $SR && $JH/java -Xmx8g -XX:+UseParallelGC -Dworlds=$SR/target/worlds -Dfast=${FAST:-true} -cp "$SR/target/snap/$s;$API;$ENG" $PK.$m "$@" ); }
 # arena <name> args...: background-friendly arena run, output to target/out/<name>.txt
 arena() { local s=$1; shift; mkdir -p $SR/target/out; run $s Arena --logs $SR/target/logs/$s "$@" > $SR/target/out/$s.txt 2>&1; cat $SR/target/out/$s.txt; }
+# variant <snapshot> <tag> args...: arena run of a snapshot with its own output name (use with --set)
+variant() { local s=$1 t=$2; shift 2; mkdir -p $SR/target/out; run $s Arena --logs $SR/target/logs/$t "$@" > $SR/target/out/$t.txt 2>&1; head -1 $SR/target/out/$t.txt; }
