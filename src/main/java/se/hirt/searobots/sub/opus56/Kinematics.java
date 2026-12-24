@@ -20,12 +20,16 @@ final class Kinematics {
 	}
 
 	/** Result of one evasion rollout. */
-	record Escape(double hitTime, double closest, double groundTime, double endX, double endY) {
+	record Escape(
+		double hitTime, double closest, double groundTime, double endX, double endY, boolean ambush) {
 		/** Seconds until something bad happens, NEVER if nothing does. */
 		double survival() {
 			return Math.min(hitTime, groundTime);
 		}
 	}
+
+	/** Pursuer distances at which laying an interceptor in its path works out. */
+	private static final double AMBUSH_NEAR = 340, AMBUSH_FAR = 620;
 
 	/** A course to follow, as a function of where we are. */
 	interface Course {
@@ -63,6 +67,9 @@ final class Kinematics {
 		return i == 0 ? path : java.util.Arrays.copyOfRange(path, i, path.length);
 	}
 
+	/** Speed for the tightest turns; the hull turns no tighter when slower, only later. */
+	static final double TIGHT_TURN = 6.5;
+
 	/** Heading error beyond which a "slow turn" plan keeps the speed down. */
 	static final double BIG_TURN = 0.9;
 
@@ -96,8 +103,11 @@ final class Kinematics {
 			th[i] = Math.atan2(t.plane.vx, t.plane.vy);
 			fuel[i] = t.fuelLeft(tick) + 4;
 		}
-		double dt = 1.0, hit = NEVER, closest = NEVER, ground = NEVER;
+		double dt = 1.0, hit = NEVER, closest = NEVER, ground = NEVER, ended = 0;
+		double straight = Math.abs(r) < 0.012 ? 8 : 0, chance = -1;
+		boolean ambush = false;
 		for (double t = dt; t <= horizon; t += dt) {
+			ended = t;
 			double max = Helm.maxTurnRate(Math.max(v, 1), hp);
 			double error = Geo.turn(h, course.heading(x, y, t, h));
 			double throttle = throttleFor(Math.abs(error) > BIG_TURN ? turnSpeed : speed, v, hp);
@@ -110,9 +120,10 @@ final class Kinematics {
 			x += sx * dt;
 			y += sy * dt;
 			double rise = Math.min(p.z() + Math.max(0, t - 8) * Math.max(0.8, 0.18 * v), Seabed.CEILING);
-			if (sea.peak(x, y) + Seabed.CLEARANCE > rise || sea.boundary(x, y) < 130)
+			if (blocked(sea, x, y, rise))
 				ground = t;
 			boolean alive = false;
+			double nearest = NEVER;
 			for (int i = 0; i < n; i++) {
 				if (fuel[i] <= 0)
 					continue;
@@ -130,17 +141,75 @@ final class Kinematics {
 				double back = Geo.clamp((rx * wx + ry * wy) / (wx * wx + wy * wy + 1e-9), 0, dt);
 				double d = Math.hypot(rx - wx * back, ry - wy * back);
 				closest = Math.min(closest, d);
+				nearest = Math.min(nearest, d);
 				if (d < 40 && hit == NEVER)
 					hit = t;
 			}
+			// A straight stretch with the pursuer at the right distance is room for an interceptor.
+			straight = Math.abs(r) < 0.012 ? straight + dt : 0;
+			if (straight == 0)
+				chance = -1;
+			else if (chance < 0 && straight >= 10 && nearest > AMBUSH_NEAR && nearest < AMBUSH_FAR)
+				chance = t;
+			ambush |= chance >= 0 && t > chance + 28;
 			if (hit != NEVER || ground != NEVER || (n > 0 && !alive))
 				break;
 		}
-		return new Escape(hit, closest, ground, x, y);
+		// Surviving the torpedoes is no use if we end up in front of a wall.
+		if (n > 0 && hit == NEVER && ground == NEVER && !wayOut(x, y, h, r, v, hp, sea))
+			ground = ended;
+		return new Escape(hit, closest, ground, x, y, ambush);
+	}
+
+	/**
+	 * Ground we cannot climb over or are about to touch, or the edge of the arena. The depth keeper
+	 * normally leaves more room than this; being a metre short of its margin is not a collision.
+	 */
+	private static boolean blocked(Seabed sea, double x, double y, double depth) {
+		double top = sea.peak(x, y);
+		return top + Seabed.CLEARANCE > Seabed.CEILING || top + 11 > depth || sea.boundary(x, y) < 130;
+	}
+
+	/** Can we run straight for that long and still turn away from whatever is ahead afterwards? */
+	static boolean canHold(SubmarineState self, double heading, double seconds, Seabed sea) {
+		Vec3 p = self.pose().position();
+		double v = self.surgeSpeed();
+		for (double t = 1; t <= seconds; t++) {
+			double rise = Math.min(p.z() + Math.max(0, t - 8) * Math.max(0.8, 0.18 * v), Seabed.CEILING);
+			double x = p.x() + v * t * Math.sin(heading), y = p.y() + v * t * Math.cos(heading);
+			if (blocked(sea, x, y, rise))
+				return false;
+		}
+		double x = p.x() + v * seconds * Math.sin(heading), y = p.y() + v * seconds * Math.cos(heading);
+		return wayOut(x, y, heading, 0, v, self.hp(), sea);
+	}
+
+	/** Is there any course that keeps us off the rocks and inside the arena for the next minute? */
+	private static boolean wayOut(double x0, double y0, double h0, double r0, double v0, int hp, Seabed sea) {
+		for (int k = 0; k < 11; k++) {
+			double goal = h0 + (k % 2 == 0 ? 1 : -1) * ((k + 1) / 2) * Math.PI / 5;
+			double x = x0, y = y0, h = h0, r = r0, v = v0;
+			boolean open = true;
+			for (int t = 0; t < 60 && open; t++) {
+				double max = Helm.maxTurnRate(Math.max(v, 1), hp);
+				// Half a circle can be turned either way.
+				double error = k == 10 ? -Math.PI + Math.abs(Geo.turn(h0, h)) : Geo.turn(h, goal);
+				double want = TorpedoPilot.turnProfile(error, max, 0.8 * max / SUB_LAG, 5);
+				r += (Geo.clamp(r + SUB_LAG * (want - r) / 4, -max, max) - r) / SUB_LAG;
+				h += r;
+				v += SURGE_ACCEL * throttleFor(TIGHT_TURN, v, hp) - SURGE_DRAG * v * Math.abs(v);
+				x += v * Math.sin(h);
+				y += v * Math.cos(h);
+				open = !blocked(sea, x, y, Seabed.CEILING);
+			}
+			if (open)
+				return true;
+		}
+		return false;
 	}
 
 	/** Time for a torpedo to meet a target at relative position d that moves with velocity s. */
-	private static double leadTime(double dx, double dy, double sx, double sy) {
+	static double leadTime(double dx, double dy, double sx, double sy) {
 		double a = TORPEDO_SPEED * TORPEDO_SPEED - sx * sx - sy * sy;
 		double b = dx * sx + dy * sy;
 		return Math.min(240, (b + Math.sqrt(b * b + a * (dx * dx + dy * dy))) / a);
@@ -203,5 +272,68 @@ final class Kinematics {
 				return Math.max(0.1, (ENDURANCE - t) * CLOSURE);
 		}
 		return -Math.hypot(x - tx, y - ty);
+	}
+
+	/** Course and speed an interceptor should hold. */
+	record Order(double heading, double speed) {
+	}
+
+	/** How far an interceptor dips below (or rises above) its own submarine to let it pass. */
+	static final double DIP = 22;
+
+	/**
+	 * Guidance of an interceptor. It leaves the tube ahead of a submarine that is faster than an
+	 * idling torpedo, so it first dips out of the way and lets the submarine pass overhead. Then it
+	 * settles on the pursuer's line and idles until it is overtaken.
+	 *
+	 * @param astern
+	 *            how far we have dropped back behind our submarine's centre
+	 * @param clear
+	 *            true once we are well below or above it
+	 * @param course
+	 *            direction the pursuer runs in
+	 * @param offset
+	 *            our distance to the right of the pursuer's line
+	 */
+	static Order ambush(double astern, boolean clear, double course, double offset) {
+		if (astern < 46)
+			return new Order(course - Geo.clamp(offset / 110, -0.5, 0.5), clear ? 6 : 16);
+		return new Order(course - Geo.clamp(offset / 75, -0.7, 0.7), Math.abs(offset) > 30 ? 13 : 8);
+	}
+
+	static double torpedoThrottle(double wanted, double speed) {
+		return Geo.clamp(Geo.sq(wanted / TORPEDO_SPEED) + 0.5 * (wanted - speed), 0, 1);
+	}
+
+	/** How an ambush would go: when the pursuer passes, how close, and how far away we are then. */
+	record Meeting(double time, double miss, double gap) {
+	}
+
+	/** Lays an ambush, launched now, for a torpedo at (ex, ey) moving at a constant velocity. */
+	static Meeting meeting(
+		double ox, double oy, double ovx, double ovy, double heading, double ex, double ey, double evx, double evy) {
+		double speed = Math.hypot(ovx, ovy), sub = Math.atan2(ovx, ovy);
+		double tx = ox + speed * 3 * Math.sin(heading) + 35 * Math.sin(heading);
+		double ty = oy + speed * 3 * Math.cos(heading) + 35 * Math.cos(heading);
+		double th = heading, tv = Math.max(6, speed), tr = 0, dt = 0.5;
+		double course = Math.atan2(evx, evy), us = Math.sin(course), uc = Math.cos(course);
+		double x = ex, y = ey, t = 3;
+		for (; t < 90; t += dt) {
+			x = ex + evx * t;
+			y = ey + evy * t;
+			double dx = tx - x, dy = ty - y;
+			if (dx * us + dy * uc <= 0)
+				break;
+			double astern = (ox + ovx * t - tx) * Math.sin(sub) + (oy + ovy * t - ty) * Math.cos(sub);
+			var order = ambush(astern, t > 8.5, course, dx * uc - dy * us);
+			double top = TORPEDO_TURN * Geo.sq(Math.min(1, tv / 8));
+			double want = TorpedoPilot.turnProfile(Geo.turn(th, order.heading), top, 0.75 * top / TORPEDO_LAG, 2);
+			tr += (Geo.clamp(tr + TORPEDO_LAG * (want - tr), -top, top) - tr) * dt / TORPEDO_LAG;
+			th += tr * dt;
+			tv += (3.97 * torpedoThrottle(order.speed, tv) - 0.0075 * tv * tv) * dt;
+			tx += tv * Math.sin(th) * dt;
+			ty += tv * Math.cos(th) * dt;
+		}
+		return new Meeting(t, Math.hypot(tx - x, ty - y), Math.hypot(tx - ox - ovx * t, ty - oy - ovy * t));
 	}
 }

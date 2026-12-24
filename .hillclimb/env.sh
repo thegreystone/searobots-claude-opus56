@@ -14,3 +14,5 @@ run() { local s=$1 m=$2; shift 2; ( cd $SR && $JH/java -Xmx8g -XX:+UseParallelGC
 arena() { local s=$1; shift; mkdir -p $SR/target/out; run $s Arena --logs $SR/target/logs/$s "$@" > $SR/target/out/$s.txt 2>&1; cat $SR/target/out/$s.txt; }
 # variant <snapshot> <tag> args...: arena run of a snapshot with its own output name (use with --set)
 variant() { local s=$1 t=$2; shift 2; mkdir -p $SR/target/out; run $s Arena --logs $SR/target/logs/$t "$@" > $SR/target/out/$t.txt 2>&1; head -1 $SR/target/out/$t.txt; }
+# trace <snapshot> <game> <minutes>: one gemini game of seed 1 with probe, to target/g<game>.txt and target/probe<game>.txt
+trace() { ( cd $SR; $JH/java -Xmx4g -Dprobe=target/probe$2.txt -Dworlds=$SR/target/worlds -Dfast=true -cp "$SR/target/snap/$1;$API;$ENG" $PK.Arena --a Probe --b gemini --games 24 --seed 1 --minutes $3 --game $2 > target/g$2.txt 2>&1 ); }

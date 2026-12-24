@@ -37,6 +37,13 @@ public final class OpusSubmarine implements SubmarineController {
 	private long lastPing;
 	private long lastShot;
 	private int salvoLeft;
+	String debug = "";
+	/** Test switch: interceptors only. */
+	boolean holdFire;
+	private double steadyHeading;
+	private long steadySince;
+	private long holdUntil;
+	private double holdHeading;
 	private int patrolIndex;
 	private double[] leg;
 	private long legTick;
@@ -80,6 +87,9 @@ public final class OpusSubmarine implements SubmarineController {
 		lastPing = -10_000;
 		lastShot = -10_000;
 		salvoLeft = 0;
+		steadyHeading = 0;
+		steadySince = 0;
+		holdUntil = 0;
 		patrolIndex = 0;
 		leg = null;
 		hits = 0;
@@ -128,7 +138,9 @@ public final class OpusSubmarine implements SubmarineController {
 			decide(in, out);
 			nextDecision = in.tick() + (threats.enemy().isEmpty() ? 25 : 15);
 		}
-		fireControl(in, out);
+		watchCourse(self, in.tick());
+		if (!screenFire(in, out) && !holdFire)
+			fireControl(in, out);
 
 		double v = self.surgeSpeed();
 		double throttle = Kinematics.throttleFor(speed, v, self.hp());
@@ -223,7 +235,13 @@ public final class OpusSubmarine implements SubmarineController {
 			wantSpeed = SEARCH_SPEED;
 		}
 		wantHeading = Geo.wrap(wantHeading);
-		if (incoming.isEmpty() && threats.enemyLaunches() < MAGAZINE && !status.equals("OPEN")) {
+		if (tick < holdUntil && incoming.isEmpty()) {
+			// Our own interceptor is still idling behind us.
+			status = "CLEAR";
+			wantHeading = holdHeading;
+			wantSpeed = 14;
+			trapped = false;
+		} else if (incoming.isEmpty() && threats.enemyLaunches() < MAGAZINE && !status.equals("OPEN")) {
 			checkRetreat(self, tick);
 			if (trapped) {
 				double unseen = (tick - cleanTick) / 50.0;
@@ -302,6 +320,8 @@ public final class OpusSubmarine implements SubmarineController {
 			return;
 		}
 		plan = null;
+		if (tick < holdUntil)
+			depth = ESCAPE_DEPTH;
 		if (trapped) {
 			depth = ESCAPE_DEPTH;
 			follow(self, retreat, wantSpeed);
@@ -339,6 +359,17 @@ public final class OpusSubmarine implements SubmarineController {
 		boolean explore = tick >= nextExplore || plan == null || plan.time < 40;
 		if (explore)
 			nextExplore = tick + 75;
+		if (tick < holdUntil) {
+			// An interceptor is waiting on our pursuer's line; turning now would bend that line.
+			Plan ahead = judge(self, null, holdHeading, 15, 0, incoming, tick);
+			if (Kinematics.canHold(self, holdHeading, (holdUntil - tick) / 50.0, sea)) {
+				plan = ahead;
+				follow(self, plan, 15);
+				status = "SCREEN " + (holdUntil - tick) / 50;
+				return;
+			}
+			holdUntil = 0;
+		}
 		plan = bestPlan(self, want, incoming, tick, plan, explore);
 		follow(self, plan, 15);
 		status = plan.time < Kinematics.NEVER ? "EVADE " + (int) plan.time : "OUTRUN";
@@ -377,7 +408,7 @@ public final class OpusSubmarine implements SubmarineController {
 				var fast = judge(self, path, 0, 15, -3, incoming, tick);
 				best = better(best, fast);
 				if (fast.time < 90)
-					best = better(best, judge(self, path, 0, 4, -4, incoming, tick));
+					best = better(best, judge(self, path, 0, Kinematics.TIGHT_TURN, -4, incoming, tick));
 			}
 		}
 		return best;
@@ -392,7 +423,7 @@ public final class OpusSubmarine implements SubmarineController {
 		List<ThreatBoard.Track> incoming, long tick) {
 		var course = path != null ? Kinematics.along(path) : Kinematics.steady(h);
 		var e = Kinematics.rollout(self, course, 15, turnSpeed, sea, incoming, tick, 230);
-		double score = escapeScore(e) + bias;
+		double score = escapeScore(e, self.torpedoesRemaining() > 0) + bias;
 		if (target.valid()) {
 			// The next salvo comes from the same place: prefer ending up far from it.
 			Vec3 me = self.pose().position();
@@ -406,10 +437,14 @@ public final class OpusSubmarine implements SubmarineController {
 		return a == null || b.score > a.score ? b : a;
 	}
 
-	private static double escapeScore(Kinematics.Escape e) {
+	/** Outrunning beats shooting the pursuer down, which beats putting off the inevitable. */
+	private static double escapeScore(Kinematics.Escape e, boolean armed) {
 		if (e.survival() >= Kinematics.NEVER)
 			return 400 + 0.3 * Math.min(500, e.closest());
-		return e.survival();
+		// One hit leaves us crippled; the rocks or the border finish us.
+		if (e.groundTime() < Kinematics.NEVER)
+			return e.groundTime() - 12;
+		return e.hitTime() + (armed && e.ambush() ? 150 : 0);
 	}
 
 	private double headingTo(Vec3 me, long tick, double x, double y) {
@@ -478,7 +513,8 @@ public final class OpusSubmarine implements SubmarineController {
 				launch(in, out);
 			return;
 		}
-		boolean doomed = plan != null && plan.time < 60 && !threats.enemy().isEmpty();
+		// With our own salvo on its way, the rest is worth more as interceptors, until it is too late for those.
+		boolean doomed = plan != null && !threats.enemy().isEmpty() && plan.time < (threats.ownRunning() > 0 ? 10 : 30);
 		if (in.activeSonarReturns().isEmpty() || tick - lastShot < 500 || threats.ownRunning() > 0 && !doomed)
 			return;
 		if (target.secondsSincePing(tick) > 0.5 || target.sigma() > 150)
@@ -489,9 +525,84 @@ public final class OpusSubmarine implements SubmarineController {
 		double margin = Kinematics.catchMargin(me.x(), me.y(), self.pose().heading(), Math.max(0, self.surgeSpeed()),
 				target.plane.x, target.plane.y, target.plane.vx, target.plane.vy, 1.5, 15);
 		if (doomed ? margin > -250 : margin > SURE_SHOT && lineOpen(me)) {
-			salvoLeft = Math.min(doomed ? 4 : 2, self.torpedoesRemaining());
+			salvoLeft = Math.min(2, self.torpedoesRemaining());
 			launch(in, out);
 		}
+	}
+
+	/** Notes since when we have been running straight; pursuers run straight only as long as we do. */
+	private void watchCourse(SubmarineState self, long tick) {
+		double h = self.pose().heading();
+		if (Math.abs(self.velocity().angular().z()) > 0.02 || Math.abs(Geo.turn(steadyHeading, h)) > 0.12) {
+			steadyHeading = h;
+			steadySince = tick;
+		}
+	}
+
+	/**
+	 * Lays an interceptor in the path of a torpedo that is going to run us down. In a long chase the
+	 * pursuer's line is known to within a few metres; the interceptor drops back onto it and goes
+	 * off as the pursuer passes, by which time we are well clear.
+	 */
+	private boolean screenFire(SubmarineInput in, SubmarineOutput out) {
+		var self = in.self();
+		long tick = in.tick();
+		if (plan == null || self.torpedoesRemaining() == 0 || tick - lastShot < 225 || in.activeSonarReturns().isEmpty())
+			return false;
+		if (plan.time >= Kinematics.NEVER && plan.closest > 130)
+			return false;
+		if (tick - steadySince < 300 || !tubesClear(self))
+			return false;
+		Vec3 me = self.pose().position();
+		Vec3 g = in.groundVelocity();
+		ThreatBoard.Track prey = null;
+		ThreatBoard.Line course = null;
+		double nearest = 1e9;
+		for (var t : threats.enemy()) {
+			if (tick <= t.screenedUntil || t.lastPing != tick)
+				continue;
+			// Whatever an earlier interceptor did to it, only echoes from after that count.
+			var line = t.line(Math.max(steadySince + 100, t.screenedUntil - 125), tick, me, g.x(), g.y());
+			if (line == null || line.sigma() > 25)
+				continue;
+			var straight = line;
+			Kinematics.Meeting m = null;
+			for (int i = 0; i < 3; i++) {
+				if (m != null)
+					line = straight.bend(me.x(), me.y(), g.x(), g.y(), m.time());
+				m = Kinematics.meeting(me.x(), me.y(), g.x(), g.y(), self.pose().heading(), line.x(), line.y(), line.vx(),
+						line.vy());
+			}
+			// Waiting makes the meeting more certain, but it also comes closer to us.
+			double bent = Math.abs(Geo.turn(Math.atan2(straight.vx(), straight.vy()), Math.atan2(line.vx(), line.vy())));
+			double doubt = line.sigma() + 0.3 * m.time() + 90 * bent;
+			if (doubt > (m.time() < 36 ? 60 : 28))
+				continue;
+			if (m.miss() < 10 && m.gap() > 100 && m.time() < 48 && t.distance(me) < nearest
+					&& Kinematics.canHold(self, self.pose().heading(), m.time() + 1, sea)) {
+				nearest = t.distance(me);
+				prey = t;
+				// Pursuers close the height difference in step with the range.
+				double pass = depthIn(self, m.time())
+						+ (line.z() - me.z()) * Math.min(1, m.gap() / Math.max(50, Math.hypot(line.x() - me.x(), line.y() - me.y())));
+				course = line.reaching(pass, m.time());
+				t.screenedUntil = tick + (long) (m.time() * 50) + 150;
+			}
+		}
+		if (prey == null)
+			return false;
+		var m = new Mission(Mission.Kind.SCREEN, tick, course.x(), course.y(), course.z(), course.vx(), course.vy(),
+				course.vz(), course.sigma(), me.x(), me.y(), me.z(), g.x(), g.y());
+		if (!OpusTorpedo.roomBelow(sea.terrain, m) && me.z() > -Kinematics.DIP - 12) {
+			prey.screenedUntil = -1;
+			return false;
+		}
+		out.launchTorpedo(new TorpedoLaunchCommand(self.pose().heading(), 0, config.minFuseRadius(), m.encode()));
+		threats.ownLaunch(tick, me, self.pose().heading(), Math.max(0, self.surgeSpeed()), prey);
+		lastShot = tick;
+		holdUntil = Math.max(holdUntil, prey.screenedUntil - 125);
+		holdHeading = self.pose().heading();
+		return true;
 	}
 
 	private boolean lineOpen(Vec3 me) {
@@ -503,10 +614,10 @@ public final class OpusSubmarine implements SubmarineController {
 		Vec3 me = self.pose().position();
 		Vec3 g = in.groundVelocity();
 		var m = new Mission(Mission.Kind.HUNT, in.tick(), target.plane.x, target.plane.y, target.z(), target.plane.vx,
-				target.plane.vy, Geo.clamp(target.sigma(), 10, 600), me.x(), me.y(), me.z(), g.x(), g.y());
+				target.plane.vy, 0, Geo.clamp(target.sigma(), 10, 600), me.x(), me.y(), me.z(), g.x(), g.y());
 		out.launchTorpedo(new TorpedoLaunchCommand(Geo.bearing(me.x(), me.y(), target.plane.x, target.plane.y), 0,
 				config.minFuseRadius(), m.encode()));
-		threats.ownLaunch(in.tick(), me, self.pose().heading(), Math.max(0, self.surgeSpeed()));
+		threats.ownLaunch(in.tick(), me, self.pose().heading(), Math.max(0, self.surgeSpeed()), null);
 		lastShot = in.tick();
 		salvoLeft--;
 	}
@@ -519,14 +630,17 @@ public final class OpusSubmarine implements SubmarineController {
 	 */
 	private double safeDepth(SubmarineState self, double wanted) {
 		Vec3 p = self.pose().position();
-		double v = Math.max(2, self.surgeSpeed());
-		double h = self.pose().heading();
-		double rate = self.velocity().angular().z();
+		boolean onLeg = leg != null && plan == null && !trapped;
+		double room = onLeg ? Math.hypot(leg[0] - p.x(), leg[1] - p.y()) + 150 : 1e9;
+		return safeDepth(p.x(), p.y(), self.pose().heading(), self.velocity().angular().z(), self.surgeSpeed(), room,
+				wanted);
+	}
+
+	private double safeDepth(double x, double y, double h, double rate, double speed, double room, double wanted) {
+		double v = Math.max(2, speed);
 		double climb = Math.max(0.8, 0.12 * v);
-		double x = p.x(), y = p.y();
 		double need = sea.peak(x, y) + Seabed.CLEARANCE;
 		double step = 40, dt = step / v;
-		double room = target != null && leg != null ? Math.hypot(leg[0] - x, leg[1] - y) + 150 : 1e9;
 		for (double s = step; s <= Math.min(room, 1700); s += step) {
 			double error = Geo.turn(h, heading);
 			rate += (Geo.clamp(error * 0.2, -0.06, 0.06) - rate) * Math.min(1, dt / 12);
@@ -536,6 +650,19 @@ public final class OpusSubmarine implements SubmarineController {
 			need = Math.max(need, sea.peak(x, y) + Seabed.CLEARANCE - climb * Math.max(0, s / v - 8));
 		}
 		return Geo.clamp(Math.max(wanted, need), -390, -22);
+	}
+
+	/** Our depth some seconds from now if we keep running straight. */
+	private double depthIn(SubmarineState self, double time) {
+		Vec3 p = self.pose().position();
+		double h = self.pose().heading(), v = self.surgeSpeed();
+		double z = p.z(), rate = self.velocity().linear().z(), dt = 2;
+		for (double t = 0; t < time; t += dt) {
+			double goal = safeDepth(p.x() + v * t * Math.sin(h), p.y() + v * t * Math.cos(h), h, 0, v, 1e9, depth);
+			rate += (Geo.clamp((goal - z) / 9, -2.5, 2.5) - rate) * 0.4;
+			z += rate * dt;
+		}
+		return z;
 	}
 
 	private void publish(SubmarineInput in, SubmarineOutput out) {

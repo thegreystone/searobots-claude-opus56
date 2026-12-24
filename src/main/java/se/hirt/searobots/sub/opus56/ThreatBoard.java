@@ -16,6 +16,47 @@ import java.util.List;
 final class ThreatBoard {
 
 	static final double FUEL_SECONDS = 240;
+	/** What a torpedo makes in a long chase, small corrections included. */
+	private static final double CRUISE = 22.8;
+
+	/** Position and velocity of something running straight. */
+	record Line(double x, double y, double z, double vx, double vy, double vz, double sigma) {
+
+		/**
+		 * The same torpedo's line as it will be after {@code time} seconds, extrapolated back to now.
+		 * Some torpedoes aim ahead of their target and run straight; others keep their nose on it and
+		 * curve in behind. The present heading tells which kind this is.
+		 */
+		Line bend(double mx, double my, double mvx, double mvy, double time) {
+			double speed = Math.hypot(vx, vy), h = Math.atan2(vx, vy);
+			double sight = Math.atan2(mx - x, my - y), ahead = lead(x, y, mx, my, mvx, mvy);
+			double full = Geo.turn(sight, ahead);
+			double share = Math.abs(full) < 0.05 ? 1 : Geo.clamp(Geo.turn(sight, h) / full, 0, 1);
+			double px = x, py = y, wx = vx, wy = vy, dt = 0.25;
+			for (double t = 0; t < time; t += dt) {
+				double cx = mx + mvx * t, cy = my + mvy * t;
+				if (Math.hypot(cx - px, cy - py) < 60)
+					break;
+				double b = Math.atan2(cx - px, cy - py);
+				double course = b + share * Geo.turn(b, lead(px, py, cx, cy, mvx, mvy));
+				wx = speed * Math.sin(course);
+				wy = speed * Math.cos(course);
+				px += wx * dt;
+				py += wy * dt;
+			}
+			return new Line(px - wx * time, py - wy * time, z, wx, wy, vz, sigma);
+		}
+
+		/** The same line, but arriving at a given depth. */
+		Line reaching(double depth, double time) {
+			return new Line(x, y, z, vx, vy, (Math.min(-3, depth) - z) / Math.max(1, time), sigma);
+		}
+
+		private static double lead(double x, double y, double mx, double my, double mvx, double mvy) {
+			double dx = mx - x, dy = my - y, t = Kinematics.leadTime(dx, dy, mvx, mvy);
+			return Math.atan2(dx + mvx * t, dy + mvy * t);
+		}
+	}
 
 	static final class Track {
 		final boolean own;
@@ -28,6 +69,12 @@ final class ThreatBoard {
 		/** Pings in a row that found nothing where this torpedo should be. */
 		private int missed;
 		private boolean matched;
+		/** Every echo so far, for fitting a straight line. */
+		private final List<Echo> echoes = new ArrayList<>();
+		/** For one of our interceptors: the torpedo it was sent to meet. */
+		Track prey;
+		/** When we last sent an interceptor at this one, and when it should get there. */
+		long screenedUntil = -1;
 		/** Course and speed of one of our own, as we expect its guidance to steer it. */
 		private double course, speed;
 
@@ -39,6 +86,99 @@ final class ThreatBoard {
 
 		double fuelLeft(long tick) {
 			return FUEL_SECONDS - (tick - born) / 50.0;
+		}
+
+		/**
+		 * Straight-line motion since a given tick, assuming a torpedo at cruise speed on a collision
+		 * course with a target moving at (vx, vy). Null when there are too few echoes.
+		 */
+		Line line(long since, long now, Vec3 me, double vx, double vy) {
+			PlanarFilter fit = null;
+			double course = Double.NaN;
+			// The known speed only constrains the direction we expect, so refine that direction first.
+			for (int pass = 0; pass < 3; pass++) {
+				fit = fit(since, now, me, vx, vy, course);
+				if (fit == null)
+					return null;
+				course = Math.atan2(fit.vx, fit.vy);
+			}
+			// Seconds ahead, a small error in speed moves the meeting point more than anything else.
+			double v = cruise() / Math.hypot(fit.vx, fit.vy);
+			fit.vx *= v;
+			fit.vy *= v;
+			double slope = 0, weight = 0;
+			for (Echo e : echoes) {
+				if (e.tick >= since) {
+					slope = 0.8 * slope + e.slope;
+					weight = 0.8 * weight + 1;
+				}
+			}
+			// On a collision course the height difference shrinks in step with the range.
+			double dx = me.x() - fit.x, dy = me.y() - fit.y;
+			double rise = slope / weight * Math.hypot(dx, dy);
+			double left = Math.max(3, Kinematics.leadTime(dx, dy, vx, vy));
+			return new Line(fit.x, fit.y, me.z() + rise, fit.vx, fit.vy, -rise / left, fit.positionSigma());
+		}
+
+		/** Speed through a long chase; most torpedoes run flat out, some do not. */
+		private double cruise() {
+			int n = echoes.size();
+			double way = 0, time = 0;
+			for (int i = n - 1; i >= 4 && time < 100; i -= 4) {
+				Echo a = echoes.get(i - 4), b = echoes.get(i);
+				way += Math.hypot(b.x - a.x, b.y - a.y);
+				time += (b.tick - a.tick) / 50.0;
+			}
+			return time > 45 && way / time < 20.5 ? way / time : CRUISE;
+		}
+
+		private PlanarFilter fit(long since, long now, Vec3 me, double vx, double vy, double course) {
+			PlanarFilter fit = null;
+			long last = 0;
+			int n = 0;
+			for (Echo e : echoes) {
+				if (e.tick < since)
+					continue;
+				if (fit == null) {
+					double b = course;
+					if (Double.isNaN(b)) {
+						double back = (now - e.tick) / 50.0;
+						double dx = me.x() - vx * back - e.x, dy = me.y() - vy * back - e.y;
+						double lead = Kinematics.leadTime(dx, dy, vx, vy);
+						b = Math.atan2(dx + vx * lead, dy + vy * lead);
+					}
+					fit = new PlanarFilter(0.004);
+					fit.initPolar(e.x, e.y, CRUISE * Math.sin(b), CRUISE * Math.cos(b), e.bearing, e.sr, e.sc, 2.5);
+					fit.speed(CRUISE, 0.25, 0, 0);
+				} else {
+					fit.predict((e.tick - last) / 50.0);
+					fit.fix(e.x, e.y, e.bearing, e.sr, e.sc);
+				}
+				last = e.tick;
+				n++;
+			}
+			if (n < 2)
+				return null;
+			fit.predict((now - last) / 50.0);
+			return fit;
+		}
+
+		/** Speed over the last few echoes; NaN when it cannot be told. */
+		private double recentSpeed(int steps) {
+			int n = echoes.size();
+			if (n <= steps)
+				return Double.NaN;
+			Echo a = echoes.get(n - 1 - steps), b = echoes.get(n - 1);
+			double dt = (b.tick - a.tick) / 50.0;
+			return dt < 4 * steps ? Double.NaN : Math.hypot(b.x - a.x, b.y - a.y) / dt;
+		}
+
+		/** True once it no longer moves like a running torpedo: disabled or out of fuel. */
+		boolean dead() {
+			if (recentSpeed(2) < 6)
+				return true;
+			// One of our interceptors went off beside it just now: believe the first sign of success.
+			return screenedUntil >= 0 && lastPing > screenedUntil - 150 && recentSpeed(1) < 7;
 		}
 
 		double distance(Vec3 p) {
@@ -53,8 +193,9 @@ final class ThreatBoard {
 	private int enemyLaunches;
 
 	/** Tell the board that we ordered a launch this tick. */
-	void ownLaunch(long tick, Vec3 me, double heading, double ownSpeed) {
+	void ownLaunch(long tick, Vec3 me, double heading, double ownSpeed, Track prey) {
 		var t = new Track(true, tick);
+		t.prey = prey;
 		t.course = heading;
 		t.speed = ownSpeed;
 		t.plane.init(me.x() + 40 * Math.sin(heading), me.y() + 40 * Math.cos(heading), 0, 0, 100, 100, 0, 4);
@@ -83,16 +224,17 @@ final class ThreatBoard {
 	List<Track> enemy() {
 		var out = new ArrayList<Track>();
 		for (Track t : tracks) {
-			if (!t.own)
+			if (!t.own && !t.dead())
 				out.add(t);
 		}
 		return out;
 	}
 
+	/** Our torpedoes on their way to the enemy submarine. */
 	int ownRunning() {
 		int n = 0;
 		for (Track t : tracks) {
-			if (t.own)
+			if (t.own && t.prey == null)
 				n++;
 		}
 		return n;
@@ -127,7 +269,8 @@ final class ThreatBoard {
 		tracks.removeIf(t -> {
 			if (t.fuelLeft(tick) < -15)
 				return true;
-			boolean lost = !t.own && tick - t.lastHeard > 1000 && t.missed > 5;
+			// Silence far away proves nothing: a ridge may be hiding it.
+			boolean lost = !t.own && tick - t.lastHeard > 1000 && t.missed > 5 && t.distance(me) < 700;
 			if (lost)
 				ghosts.add(t);
 			return lost;
@@ -154,7 +297,11 @@ final class ThreatBoard {
 	/** Moves the expected course of one of our own torpedoes towards the target. */
 	private static void steerOwn(Track t, TargetTracker target, long tick, double dt) {
 		double age = (tick - t.born) / 50.0;
-		if (age > 3) {
+		if (t.prey != null) {
+			// Interceptors keep our course and drop back.
+			if (age > 7)
+				t.speed = Math.max(8, t.speed - 0.0075 * t.speed * t.speed * dt);
+		} else if (age > 3) {
 			t.speed += (3.97 - 0.0075 * t.speed * t.speed) * dt;
 			if (target.valid()) {
 				double dx = target.plane.x - t.plane.x, dy = target.plane.y - t.plane.y;
@@ -227,7 +374,7 @@ final class ThreatBoard {
 		return t;
 	}
 
-	private record Echo(double x, double y, double z, boolean sure, double bearing, double range, double flat, double sr, double sc) {
+	private record Echo(long tick, double slope, double x, double y, double z, boolean sure, double bearing, double range, double flat, double sr, double sc) {
 	}
 
 	/** Matches the echoes of one ping to tracks, best pairs first, never two echoes to one track. */
@@ -238,7 +385,7 @@ final class ThreatBoard {
 				continue;
 			double z = Double.isFinite(c.estimatedDepth()) ? c.estimatedDepth() : me.z();
 			double flat = Math.sqrt(Math.max(1, c.range() * c.range() - Geo.sq(z - me.z())));
-			echoes.add(new Echo(me.x() + flat * Math.sin(c.bearing()), me.y() + flat * Math.cos(c.bearing()), z,
+			echoes.add(new Echo(tick, (z - me.z()) / Math.max(40, flat), me.x() + flat * Math.sin(c.bearing()), me.y() + flat * Math.cos(c.bearing()), z,
 					c.classification() == SonarContact.Classification.TORPEDO, c.bearing(), c.range(), flat, Math.max(1, 0.022 * c.range()), Math.max(1, flat * 0.007)));
 		}
 		var free = new ArrayList<>(tracks);
@@ -284,6 +431,7 @@ final class ThreatBoard {
 		t.depth.rate = Geo.clamp(t.depth.rate, -12, 12);
 		t.lastPing = t.lastHeard = tick;
 		t.pings++;
+		t.echoes.add(e);
 		t.missed = 0;
 	}
 

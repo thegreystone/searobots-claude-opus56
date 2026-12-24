@@ -38,7 +38,13 @@ public final class Probe implements SubmarineController {
 	}
 
 	@Override
-	public void onTick(SubmarineInput in, SubmarineOutput out) {
+	public void onTick(SubmarineInput in, SubmarineOutput order) {
+		var out = (SubmarineOutput) java.lang.reflect.Proxy.newProxyInstance(Probe.class.getClassLoader(),
+				new Class<?>[] {SubmarineOutput.class}, (proxy, method, args) -> {
+					if (method.getName().equals("launchTorpedo"))
+						w.printf(Locale.ROOT, "%7.1f FIRE %s%n", in.tick() / 50.0, ((TorpedoLaunchCommand) args[0]).missionData());
+					return method.invoke(order, args);
+				});
 		inner.onTick(in, out);
 		var p = in.self().pose().position();
 		double t = in.tick() / 50.0;

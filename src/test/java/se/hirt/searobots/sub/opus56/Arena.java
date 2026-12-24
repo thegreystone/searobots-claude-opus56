@@ -98,6 +98,14 @@ public final class Arena {
 								if (step > 0)
 									log.append(String.format(Locale.ROOT, "%7.1f LAUNCH %s #%d range=%.0f aspect=%.0f offbow=%.0f%n",
 											tick / 50.0, rec.owner == 0 ? "A" : "B", t.id(), rec.range, rec.aspect, rec.offBow));
+								if (step > 0 && rec.owner == 0) {
+									for (var o : live) {
+										var q = o.pose().position();
+										if (o.ownerId() != t.ownerId())
+											log.append(String.format(Locale.ROOT, "%7.1f FOE #%d (%.0f,%.0f,%.0f) h%.1f v%.1f%n", tick / 50.0,
+													o.id(), q.x(), q.y(), q.z(), Math.toDegrees(o.pose().heading()), o.speed()));
+									}
+								}
 							}
 							double d = foe.hp() > 0 || rec.damage > 0 ? HullGeometry.bowDistanceToHull(t, foe) : 1e9;
 							rec.closest = Math.min(rec.closest, d);
@@ -109,6 +117,18 @@ public final class Arena {
 							if (!t.alive()) {
 								rec.fate = t.detonated() ? "BOOM" : "LOST";
 								double own = HullGeometry.bowDistanceToHull(t, me);
+								if (step > 0) {
+									for (var o : live) {
+										if (o.ownerId() == t.ownerId() || !o.alive())
+											continue;
+										var q = o.pose().position();
+										double gap = q.distanceTo(tp);
+										if (gap < 400)
+											log.append(String.format(Locale.ROOT, "%7.1f NEAR #%d to #%d: %.0f m, along %.0f, dz %.0f%n", tick / 50.0,
+													t.id(), o.id(), gap, (q.x() - tp.x()) * Math.sin(o.pose().heading())
+															+ (q.y() - tp.y()) * Math.cos(o.pose().heading()), q.z() - tp.z()));
+									}
+								}
 								if (step > 0)
 									log.append(String.format(Locale.ROOT,
 											"%7.1f %s %s #%d foeHull=%.1f ownHull=%.0f fuel=%.0f floorGap=%.0f%n", tick / 50.0,
@@ -154,8 +174,8 @@ public final class Arena {
 									sb.speed(), sb.sourceLevelDb(), sb.hp(), pa.distanceTo(pb)));
 							for (var t : live) {
 								var foe = subs.get(1 - t.ownerId());
-								log.append(String.format(Locale.ROOT, " %s%d:%.0f/%.0f", t.ownerId() == ia ? "a" : "b",
-										t.id() - 1000, HullGeometry.bowDistanceToHull(t, foe), t.speed()));
+								log.append(String.format(Locale.ROOT, " %s%d:%.0f/%.0f@%.0f", t.ownerId() == ia ? "a" : "b",
+										t.id() - 1000, HullGeometry.bowDistanceToHull(t, foe), t.speed(), t.pose().position().z()));
 							}
 							log.append('\n');
 						}

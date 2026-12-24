@@ -104,7 +104,7 @@ public final class Dodge {
 					continue;
 				double flat = Math.sqrt(Math.max(1, c.range() * c.range() - Geo.sq(c.estimatedDepth() - p.z())));
 				var m = new Mission(Mission.Kind.HUNT, in.tick(), p.x() + flat * Math.sin(c.bearing()),
-						p.y() + flat * Math.cos(c.bearing()), c.estimatedDepth(), 0, 0, c.range() * 0.03, p.x(), p.y(), p.z(), 0, 0);
+						p.y() + flat * Math.cos(c.bearing()), c.estimatedDepth(), 0, 0, 0, c.range() * 0.03, p.x(), p.y(), p.z(), 0, 0);
 				out.launchTorpedo(new TorpedoLaunchCommand(c.bearing(), 0, fuse, m.encode()));
 				fired++;
 				last = in.tick();
@@ -112,23 +112,36 @@ public final class Dodge {
 		}
 	}
 
+	/** Real submarine that may shoot at torpedoes but not at the gunner; or, with -Dunarmed=true, not at all. */
+	static SubmarineController last;
+
+	static SubmarineController defender() {
+		var sub = new OpusSubmarine();
+		sub.holdFire = true;
+		last = sub;
+		return Boolean.getBoolean("unarmed") ? new Unarmed(sub) : sub;
+	}
+
 	static Out run(String torp, int salvo, double fuse, double range, double aspect, long seed, boolean trace, PrintStream real) {
 		var base = GeneratedWorld.flatOcean(-600, -150);
 		var cfg = new MatchConfig(seed, 50, 50 * 420, 2, 8, 1000, 50, 5, 30, -400, -700, base.config().battleArea(), 1500, 10,
 				-30, -1000, 15, base.config().startTime());
 		var world = new GeneratedWorld(cfg, base.terrain(), List.of(), new CurrentField(List.of()),
-				List.of(new Vec3(0, -500, -150), new Vec3(0, range - 500, -200)));
+				List.of(new Vec3(0, -500, -150), new Vec3(0, range - 500, -170)));
 		var sim = new SimulationLoop();
 		sim.setSpeedMultiplier(1e9);
 		double[] best = {1e9};
 		int[] st = {1000, 0};
-		sim.run(world, List.of(new Gunner(torp, salvo, 250, fuse), new Unarmed(new OpusSubmarine())),
+		sim.run(world, List.of(new Gunner(torp, salvo, 250, fuse), defender()),
 				List.of(VehicleConfig.submarine(), VehicleConfig.submarine()), List.of(0.0, aspect), new SimulationListener() {
+					String seen = "";
+
 					@Override
 					public void onTick(long tick, List<SubmarineSnapshot> subs, List<TorpedoSnapshot> torps) {
 						var me = subs.get(1);
 						for (var t : torps)
-							best[0] = Math.min(best[0], HullGeometry.bowDistanceToHull(t, me));
+							if (t.ownerId() == 0)
+								best[0] = Math.min(best[0], HullGeometry.bowDistanceToHull(t, me));
 						if (me.hp() < st[0]) {
 							st[1]++;
 							if (trace)
@@ -140,9 +153,31 @@ public final class Dodge {
 							real.printf("%5.0f (%.0f,%.0f,%.0f) h%.0f v%.1f %s", tick / 50.0, p.x(), p.y(), p.z(),
 									Math.toDegrees(me.pose().heading()), me.speed(), me.status());
 							for (var t : torps)
-								real.printf(" | %d d%.0f v%.0f z%.0f", t.id() - 1000, HullGeometry.bowDistanceToHull(t, me), t.speed(),
+								real.printf(" | %s%d (%.0f,%.0f) d%.0f v%.0f z%.0f", t.ownerId() == 1 ? "own" : "", t.id() - 1000, t.pose().position().x(), t.pose().position().y(), HullGeometry.bowDistanceToHull(t, me), t.speed(),
 										t.pose().position().z());
 							real.println();
+						}
+						if (trace && last instanceof OpusSubmarine o && !o.debug.equals(seen)) {
+							seen = o.debug;
+							real.printf("%6.2f %s |", tick / 50.0, seen);
+							for (var t : torps)
+								if (t.ownerId() == 0)
+									real.printf(" %d (%.1f,%.1f,%.1f) v%.2f", t.id() - 1000, t.pose().position().x(), t.pose().position().y(), t.pose().position().z(), t.speed());
+							real.println();
+						}
+						if (trace) {
+							for (var t : torps) {
+								if (!t.alive() && t.ownerId() == 1) {
+									real.printf("%5.1f own %d gone at (%.0f,%.0f,%.0f):", tick / 50.0, t.id() - 1000, t.pose().position().x(), t.pose().position().y(), t.pose().position().z());
+									for (var o : torps)
+										if (o.ownerId() == 0) {
+											var q = o.pose().position();
+											double al = (q.x() - t.pose().position().x()) * Math.sin(o.pose().heading()) + (q.y() - t.pose().position().y()) * Math.cos(o.pose().heading());
+											real.printf("  %d at %.0f m (along %.0f, dz %.0f)", o.id() - 1000, q.distanceTo(t.pose().position()), al, q.z() - t.pose().position().z());
+										}
+									real.println();
+								}
+							}
 						}
 						if (me.hp() <= 0 || (tick > 3000 && torps.isEmpty()))
 							sim.stop();

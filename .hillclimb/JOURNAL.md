@@ -29,3 +29,17 @@ NavCheck, Chart. codex is easy, claude is slow (CPU), gemini is the hard one.
   last clean ping (WARY/RESET states).
 - Own torpedoes were booked as hostile when fired during evasion; now dead-reckoned from launch.
 - WORK_DEPTH -160 instead of -280: no gain (4-10-10 vs 7-10-7, v5).
+- v6 (phantom + dead reckoning, 45 min cap): 7-4-13, mostly timeouts. Matches need the full 120 min.
+- Interceptors (v7, 120 min): gemini 15-6-2. Dodge bench, pair fired at 1600-3000 m: alive 0% -> 75-100%. Below ~1000 m they
+  cannot help (no time to drop back). Lessons: a U-turn takes too long, so idle on the pursuer's line and be overtaken; dip 28 m
+  under the own hull first; measure the line only while running straight; depth difference shrinks with range (constant slope);
+  pursuers without full lead fly a curve ("bend"); own depth changes over rising ground must be predicted (depthIn).
+- v7 losses: ran over the border because the rollout ended when the pursuer's fuel did (now roomToTurn at the end);
+  interceptor blew up beside the own sub after it slowed down (hold course while one is out, interceptor pings for clearance);
+  interceptor fired too late because the plan never offered a straight leg at 340-620 m (Escape.ambush bonus).
+- v10: gemini 16-5-3. Interceptors missed ~65 m along the pursuer's path: the fitted speed drifted to 23.8 m/s because the
+  direction correction added to it. Pin the speed to 22.8 (v11) and wait until the meeting point is certain ("doubt").
+- v11: 18-3-3, two of the losses were leaving the arena while holding course for an interceptor -> canHold/wayOut (v12).
+- Escape plans collapsed when the depth keeper was centimetres short of the 24 m clearance: every heading "hit ground in 9 s".
+  Hard limit 11 m in rollouts, 24 m stays the comfort margin (v14). Also keep the last torpedoes for interceptors instead of
+  firing them all when doomed. v14 gemini, seed 1, first 21 games: 20-0-1.

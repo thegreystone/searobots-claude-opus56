@@ -37,7 +37,10 @@ final class OpusTorpedo implements TorpedoController {
 	private double ownerZ;
 	private double previousMiss = Double.MAX_VALUE;
 	private double detour;
+	private double passDepth = Double.NaN;
 	private long nextDetour;
+	private double ownerRange;
+	private long ownerHeard = -1;
 
 	@Override
 	public void onLaunch(TorpedoLaunchContext context) {
@@ -48,7 +51,7 @@ final class OpusTorpedo implements TorpedoController {
 			Vec3 p = context.launchPosition();
 			double h = context.launchHeading();
 			mission = new Mission(Mission.Kind.HUNT, 0, p.x() + 1500 * Math.sin(h), p.y() + 1500 * Math.cos(h), p.z(), 0,
-					0, 800, p.x(), p.y(), p.z(), 0, 0);
+					0, 0, 800, p.x(), p.y(), p.z(), 0, 0);
 		}
 		double s = Math.max(5, mission.sigma());
 		target.init(mission.x(), mission.y(), mission.vx(), mission.vy(), s * s / 2, s * s / 2, 0, 9);
@@ -72,8 +75,81 @@ final class OpusTorpedo implements TorpedoController {
 
 		output.setThrottle(1.0);
 		output.activeSonarPing();
+		if (mission.kind() == Mission.Kind.SCREEN) {
+			screen(input, output);
+			return;
+		}
 		absorbEchoes(input);
 		hunt(input, output);
+	}
+
+	/**
+	 * Interceptor. Torpedoes are invisible to torpedo sonar, so this one flies on arithmetic alone:
+	 * a torpedo chasing a submarine on a steady course runs in a straight line, and the submarine
+	 * has measured that line. Settle on it ahead of the pursuer, idle, and fire the warhead at the
+	 * moment it draws level.
+	 */
+	private void screen(TorpedoInput input, TorpedoOutput output) {
+		var pose = input.self();
+		Vec3 me = pose.position();
+		Vec3 ground = input.groundVelocity();
+		double t = (input.tick() - mission.tick()) * input.deltaTimeSeconds();
+		double ex = mission.x() + mission.vx() * t, ey = mission.y() + mission.vy() * t;
+		double course = Math.atan2(mission.vx(), mission.vy());
+		double dx = me.x() - ex, dy = me.y() - ey;
+		double ahead = dx * Math.sin(course) + dy * Math.cos(course);
+		double offset = dx * Math.cos(course) - dy * Math.sin(course);
+		double sx = me.x() - mission.ownX() - mission.ownVx() * t, sy = me.y() - mission.ownY() - mission.ownVy() * t;
+		double sub = Math.atan2(mission.ownVx(), mission.ownVy());
+		double astern = -sx * Math.sin(sub) - sy * Math.cos(sub);
+		double clear = clearance(input, Math.hypot(sx, sy));
+		var order = Kinematics.ambush(astern, Math.abs(me.z() - mission.ownZ()) > 14, course, offset);
+		double heading = Geo.wrap(order.heading());
+		// Depth they will have when they draw level with us.
+		double pass = Math.max(0, ahead) / Math.max(5, Math.hypot(mission.vx(), mission.vy()) - input.speed());
+		double ez = Math.min(-5, mission.z() + mission.vz() * (t + pass));
+		if (astern < 46) {
+			if (Double.isNaN(passDepth))
+				passDepth = mission.ownZ() + (roomBelow(terrain, mission) ? -Kinematics.DIP : Kinematics.DIP);
+			ez = passDepth;
+		}
+		double pitch = Geo.clamp(Math.atan2(ez - me.z() - 5 * ground.z(), 35), -0.7, 0.7);
+		pitch = Math.max(pitch, terrainPitch(me, pose.heading(), heading, 1000, Math.min(0, ground.z())));
+		if (me.z() > SURFACE_LIMIT - 6)
+			pitch = Math.min(pitch, (SURFACE_LIMIT - me.z()) * 0.05);
+		pilot.steer(pose, input.velocity(), input.speed(), heading, pitch, 0, output);
+		output.setThrottle(Kinematics.torpedoThrottle(order.speed(), input.speed()));
+		output.publishTarget(ex, ey, ez);
+		// Both charges sit in the nose, so compare nose with nose.
+		double lead = HALF_NOSE * (Math.cos(Geo.turn(course, pose.heading())) - 1);
+		if (input.tick() - launchTick > 125 && ahead + lead < 0.3 && clear > 88)
+			output.detonate();
+	}
+
+	/**
+	 * Distance to the nearest submarine we must not blow up along with the pursuer: measured if we
+	 * have heard one lately, otherwise reckoned from its course at launch.
+	 */
+	private double clearance(TorpedoInput input, double reckoned) {
+		double near = Double.MAX_VALUE;
+		for (SonarContact c : input.activeSonarReturns()) {
+			if (c.classification() != SonarContact.Classification.TORPEDO && c.range() > 0)
+				near = Math.min(near, c.range());
+		}
+		if (near < Double.MAX_VALUE) {
+			ownerRange = near;
+			ownerHeard = input.tick();
+		}
+		return ownerHeard >= 0 && input.tick() - ownerHeard < 150 ? ownerRange : reckoned;
+	}
+
+	/** Is the water deep enough to dip under the submarine for the next few hundred metres? */
+	static boolean roomBelow(TerrainMap terrain, Mission m) {
+		for (double t = 2; t < 26; t += 2) {
+			if (terrain.elevationAt(m.ownX() + m.ownVx() * t, m.ownY() + m.ownVy() * t) > m.ownZ() - Kinematics.DIP - 16)
+				return false;
+		}
+		return true;
 	}
 
 	private void absorbEchoes(TorpedoInput input) {
