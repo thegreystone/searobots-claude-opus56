@@ -89,6 +89,7 @@ final class Seabed {
 	private int chartCols, chartRows;
 	private double chartStep;
 	private float[] chartCost;
+	private float[] chartTop;
 	private float[] reached;
 	private int[] cameFrom;
 	private long[] heap;
@@ -99,6 +100,7 @@ final class Seabed {
 		chartCols = cols / CHART_CELL + 1;
 		chartRows = rows / CHART_CELL + 1;
 		chartCost = new float[chartCols * chartRows];
+		chartTop = new float[chartCols * chartRows];
 		for (int r = 0; r < chartRows; r++) {
 			for (int c = 0; c < chartCols; c++) {
 				double x = x0 + (c + 0.5) * chartStep, y = y0 + (r + 0.5) * chartStep;
@@ -112,6 +114,7 @@ final class Seabed {
 				if (top > SHOAL || border < 250)
 					cost = 60;
 				chartCost[r * chartCols + c] = cost;
+				chartTop[r * chartCols + c] = border < 250 ? 0 : (float) top;
 			}
 		}
 		reached = new float[chartCols * chartRows];
@@ -215,5 +218,102 @@ final class Seabed {
 				break;
 		}
 		return best != null ? best : new double[] {gx, gy};
+	}
+
+	// ── Reachable water ──────────────────────────────────────────────
+
+	/** Ground above this cannot be crossed even in an emergency. */
+	private static final double WALL = -58;
+
+	/** Shortest-path field from one position: how far every cell is and how to get there. */
+	final class Reach {
+		private final float[] dist = new float[chartCols * chartRows];
+		private final int[] from = new int[chartCols * chartRows];
+		private final int origin;
+		private final double ox, oy;
+
+		private Reach(double x, double y) {
+			ox = x;
+			oy = y;
+			origin = chartIndex(x, y);
+			Arrays.fill(dist, Float.MAX_VALUE);
+		}
+
+		/** Well separated destinations, farthest first. */
+		java.util.List<double[]> goals(double distance, double spacing, int max) {
+			var out = new java.util.ArrayList<double[]>();
+			for (double d = distance; d > 500 && out.size() < max; d -= 500) {
+				for (int i = 0; i < dist.length && out.size() < max; i++) {
+					if (dist[i] > d || dist[i] < d - 1.5 * chartStep)
+						continue;
+					double x = chartX(i), y = chartY(i);
+					boolean near = false;
+					for (double[] g : out)
+						near |= Math.hypot(g[0] - x, g[1] - y) < spacing;
+					if (!near)
+						out.add(new double[] {x, y, i, dist[i]});
+				}
+			}
+			return out;
+		}
+
+		/** Route to a goal as a list of turning points, corners cut where the water allows. */
+		double[][] path(double[] goal) {
+			var nodes = new java.util.ArrayList<double[]>();
+			for (int i = (int) goal[2]; i >= 0 && i != origin && nodes.size() < 400; i = from[i])
+				nodes.add(new double[] {chartX(i), chartY(i)});
+			java.util.Collections.reverse(nodes);
+			var out = new java.util.ArrayList<double[]>();
+			double x = ox, y = oy;
+			for (int i = 0; i < nodes.size();) {
+				int j = i;
+				for (int k = Math.min(nodes.size() - 1, i + 24); k > i; k -= 3) {
+					if (peakAlong(x, y, nodes.get(k)[0], nodes.get(k)[1]) < WALL) {
+						j = k;
+						break;
+					}
+				}
+				double[] n = nodes.get(j);
+				out.add(n);
+				x = n[0];
+				y = n[1];
+				i = j + 1;
+			}
+			return out.toArray(double[][]::new);
+		}
+	}
+
+	/** Explores all water within {@code limit} metres of travel. */
+	Reach explore(double x, double y, double limit) {
+		var field = new Reach(x, y);
+		heapSize = 0;
+		field.dist[field.origin] = 0;
+		field.from[field.origin] = -1;
+		push(0, field.origin);
+		while (heapSize > 0) {
+			long top = pop();
+			int i = (int) top;
+			float key = Float.intBitsToFloat((int) (top >>> 32));
+			if (key > field.dist[i] || key > limit)
+				continue;
+			int c = i % chartCols, r = i / chartCols;
+			for (int dr = -1; dr <= 1; dr++) {
+				for (int dc = -1; dc <= 1; dc++) {
+					int cc = c + dc, rr = r + dr;
+					if ((dr | dc) == 0 || cc < 0 || rr < 0 || cc >= chartCols || rr >= chartRows)
+						continue;
+					int j = rr * chartCols + cc;
+					if (chartTop[j] > WALL)
+						continue;
+					float d = key + (dr != 0 && dc != 0 ? 1.4142f : 1f) * (float) chartStep;
+					if (d < field.dist[j]) {
+						field.dist[j] = d;
+						field.from[j] = i;
+						push(d, j);
+					}
+				}
+			}
+		}
+		return field;
 	}
 }

@@ -58,10 +58,27 @@ public final class Probe implements SubmarineController {
 		}
 		if (in.tick() % 200 == 0 && !inner.threats.enemy().isEmpty() && Boolean.getBoolean("fan")) {
 			for (int k = 0; k < 24; k++) {
-				var e = Kinematics.rollout(in.self(), k * Geo.TWO_PI / 24, 1, inner.sea, inner.threats.enemy(), in.tick(), 230);
+				var e = Kinematics.rollout(in.self(), Kinematics.steady(k * Geo.TWO_PI / 24), 15, 15, inner.sea, inner.threats.enemy(), in.tick(), 230);
 				w.printf(Locale.ROOT, " %d:%s/%s", k * 15, e.hitTime() > 999 ? "-" : (int) e.hitTime(), e.groundTime() > 999 ? "-" : (int) e.groundTime());
 			}
 			w.println();
+			var field = inner.sea.explore(p.x(), p.y(), 3600);
+			for (var g : field.goals(3500, 450, 36)) {
+				var path = field.path(g);
+				var e = Kinematics.rollout(in.self(), Kinematics.along(path), 15, 4, inner.sea, inner.threats.enemy(), in.tick(), 230);
+				w.printf(Locale.ROOT, "   goal(%.0f,%.0f) d%.0f hit%.0f gnd%.0f at(%.0f,%.0f) via", g[0], g[1], g[3], Math.min(999, e.hitTime()), Math.min(999, e.groundTime()), e.endX(), e.endY());
+				for (var q : path)
+					w.printf(Locale.ROOT, " (%.0f,%.0f)", q[0], q[1]);
+				w.println();
+			}
+			for (int r = 12; r >= -12; r--) {
+				w.print("   ");
+				for (int c = -20; c <= 20; c++) {
+					double top = inner.sea.peak(p.x() + c * 80, p.y() + r * 80);
+					w.print(r == 0 && c == 0 ? "@" : top > -58 ? "#" : top > -120 ? "+" : top > -200 ? "-" : ".");
+				}
+				w.println();
+			}
 		}
 		for (var c : in.activeSonarReturns())
 			w.printf(Locale.ROOT, "%7.1f ECHO %s r%.0f b%.0f z%.0f%n", t, c.classification(), c.range(), Math.toDegrees(c.bearing()), c.estimatedDepth());

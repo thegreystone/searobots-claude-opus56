@@ -192,6 +192,14 @@ public final class Arena {
 		double trace = Double.parseDouble(opt.getOrDefault("trace", only > 0 ? "10" : "0"));
 		boolean quiet = opt.containsKey("brief");
 		String dir = opt.get("logs");
+		// --set FIELD=value[,FIELD=value]: tweak a tunable of the submarine for one run
+		for (String kv : opt.getOrDefault("set", "").split(",")) {
+			if (kv.isEmpty())
+				continue;
+			var f = OpusSubmarine.class.getDeclaredField(kv.substring(0, kv.indexOf('=')));
+			f.setAccessible(true);
+			f.setDouble(null, Double.parseDouble(kv.substring(kv.indexOf('=') + 1)));
+		}
 		PrintStream real = System.out;
 		System.setOut(new PrintStream(OutputStream.nullOutputStream()));
 		var pool = Executors.newFixedThreadPool(threads);

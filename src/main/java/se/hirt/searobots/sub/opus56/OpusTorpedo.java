@@ -20,6 +20,9 @@ final class OpusTorpedo implements TorpedoController {
 	private static final double SURFACE_LIMIT = -4.0;
 	private static final double HALF_NOSE = 2.5;
 	private static final double TURN_PERSISTENCE = 20;
+	private static final double TURN_RADIUS = 210;
+	/** We do not try to pass over ground higher than this. */
+	private static final double SHALLOWEST = -16;
 
 	private final TorpedoPilot pilot = new TorpedoPilot();
 	private final TurnFilter target = new TurnFilter();
@@ -33,6 +36,8 @@ final class OpusTorpedo implements TorpedoController {
 	private int fixes;
 	private double ownerZ;
 	private double previousMiss = Double.MAX_VALUE;
+	private double detour;
+	private long nextDetour;
 
 	@Override
 	public void onLaunch(TorpedoLaunchContext context) {
@@ -137,10 +142,15 @@ final class OpusTorpedo implements TorpedoController {
 
 		double flat = Math.hypot(aimX - me.x(), aimY - me.y());
 		double heading = Geo.bearing(me.x(), me.y(), aimX, aimY);
+		if (input.tick() >= nextDetour) {
+			nextDetour = input.tick() + 10;
+			detour = detour(me, pose.heading(), Math.tan(Geo.clamp(pose.pitch(), -0.7, 0.7)), heading, flat);
+		}
+		heading = Geo.wrap(heading + detour);
 		double sink = ground.z() - input.speed() * Math.sin(pose.pitch());
 		double pitch = Math.atan2(aimZ - me.z() - sink * Math.min(t, 20), Math.max(flat, 5));
 		pitch = Geo.clamp(pitch, -0.8, 0.8);
-		pitch = Math.max(pitch, terrainPitch(me, pose.heading(), heading, flat, aimZ));
+		pitch = Math.max(pitch, terrainPitch(me, pose.heading(), heading, flat, Math.min(0, ground.z())));
 		if (me.z() > SURFACE_LIMIT - 6)
 			pitch = Math.min(pitch, (SURFACE_LIMIT - me.z()) * 0.05);
 
@@ -150,20 +160,54 @@ final class OpusTorpedo implements TorpedoController {
 	}
 
 	/** Pitch needed to clear the ground ahead, both where we point and where we are turning to. */
-	private double terrainPitch(Vec3 me, double nose, double wanted, double flat, double aimZ) {
+	private double terrainPitch(Vec3 me, double nose, double wanted, double flat, double sinking) {
 		double need = -1;
 		double reach = Math.min(420, Math.max(60, flat));
 		for (double s = 6; s <= reach; s += 12) {
 			double h = nose + Geo.turn(nose, wanted) * Math.min(1, s / 200);
 			double floor = terrain.elevationAt(me.x() + Math.sin(h) * s, me.y() + Math.cos(h) * s);
 			// A target sitting near the bottom must still be reachable.
-			double clear = s > flat - 80 ? 4 : 10;
-			double rise = floor + clear - me.z();
+			double clear = s > flat - 80 ? 4 : 13;
+			double rise = floor + clear - me.z() - sinking * Math.min(2.5, s / 20);
 			if (rise > -s) {
 				need = Math.max(need, Math.atan2(rise, Math.max(4, s - 18)));
 			}
 		}
 		return Math.min(need, 0.95);
+	}
+
+	/** Smallest change of heading that leads past islands and slopes too steep to climb. */
+	private double detour(Vec3 me, double nose, double slope, double wanted, double flat) {
+		double reach = Math.min(flat - 40, 750);
+		if (reach < 60)
+			return 0;
+		double best = Double.MAX_VALUE, choice = 0;
+		for (int k = 0; k < 25; k++) {
+			double offset = (k % 2 == 0 ? 1 : -1) * ((k + 1) / 2) * 0.16;
+			double open = openWater(me, nose, slope, wanted + offset, reach);
+			double cost = Math.abs(offset) + 0.3 * Math.abs(offset - detour) + (open < reach ? 3 + 4 * (1 - open / reach) : 0);
+			if (cost < best) {
+				best = cost;
+				choice = offset;
+			}
+			if (k == 0 && open >= reach && Math.abs(detour) < 0.2)
+				return 0;
+		}
+		return choice;
+	}
+
+	/** How far we get on a heading, turn included, before the ground is higher than we can climb. */
+	private double openWater(Vec3 me, double nose, double slope, double heading, double reach) {
+		double x = me.x(), y = me.y(), h = nose;
+		for (double s = 15; s <= reach; s += 15) {
+			h += Geo.clamp(Geo.turn(h, heading), -15 / TURN_RADIUS, 15 / TURN_RADIUS);
+			x += 15 * Math.sin(h);
+			y += 15 * Math.cos(h);
+			double floor = terrain.elevationAt(x, y);
+			if (floor > SHALLOWEST || floor + 9 > me.z() + Math.min(0.65 * s, slope * s + 0.0009 * s * s))
+				return s;
+		}
+		return reach;
 	}
 
 	private void fireAtClosestApproach(TorpedoInput input, TorpedoOutput output, Vec3 me, Vec3 ground) {
