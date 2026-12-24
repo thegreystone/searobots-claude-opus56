@@ -122,6 +122,9 @@ public final class Dodge {
 		}
 	}
 
+	/** Interceptors launched, and how many went off close enough to a torpedo to destroy it. */
+	private static final java.util.concurrent.atomic.AtomicInteger SHOTS = new java.util.concurrent.atomic.AtomicInteger(), KILLS = new java.util.concurrent.atomic.AtomicInteger();
+
 	/** Real submarine that may shoot at torpedoes but not at the gunner; or, with -Dunarmed=true, not at all. */
 	static SubmarineController last;
 
@@ -152,7 +155,7 @@ public final class Dodge {
 		sim.run(world, List.of(new Gunner(torp, salvo, 250, fuse), defender()),
 				List.of(VehicleConfig.submarine(), VehicleConfig.submarine()), List.of(0.0, aspect), new SimulationListener() {
 					String seen = "", lastWord = "";
-					final Set<Integer> known = new HashSet<>();
+					final Set<Integer> known = new HashSet<>(), fired = new HashSet<>();
 
 					@Override
 					public void onTick(long tick, List<SubmarineSnapshot> subs, List<TorpedoSnapshot> torps) {
@@ -199,6 +202,18 @@ public final class Dodge {
 								if (t.ownerId() == 0)
 									real.printf(" %d (%.1f,%.1f,%.1f) v%.2f", t.id() - 1000, t.pose().position().x(), t.pose().position().y(), t.pose().position().z(), t.speed());
 							real.println();
+						}
+						for (var t : torps) {
+							if (t.ownerId() == 1 && fired.add(t.id()))
+								SHOTS.incrementAndGet();
+							if (!t.alive() && t.ownerId() == 1) {
+								double gap = 1e9;
+								for (var o : torps)
+									if (o.ownerId() == 0)
+										gap = Math.min(gap, o.pose().position().distanceTo(t.pose().position()));
+								if (gap < 27)
+									KILLS.incrementAndGet();
+							}
 						}
 						if (trace) {
 							for (var t : torps) {
@@ -274,7 +289,7 @@ public final class Dodge {
 		PrintStream real = System.out;
 		System.setOut(new PrintStream(OutputStream.nullOutputStream()));
 		if (a.length > 3) {
-			var rng = new Random(Long.parseLong(a[3]));
+			var rng = new Random(Long.parseLong(a[3]) * 0x9E3779B97F4A7C15L);
 			real.println(run(a[0], Integer.parseInt(a[1]), 12, Double.parseDouble(a[2]), aspect(rng), Long.parseLong(a[3]), true, real));
 			return;
 		}
@@ -286,10 +301,13 @@ public final class Dodge {
 		for (String torp : a.length > 2 ? a[2].split(",") : new String[] {"opus", "lead", "fast", "pure"}) {
 			real.printf("%-5s salvo %d untouched%%/alive%% :", torp, salvo);
 			for (double r : ranges) {
+				SHOTS.set(0);
+				KILLS.set(0);
 				var fs = new ArrayList<Future<Out>>();
 				for (int i = 0; i < n; i++) {
 					long seed = 300 + i;
-					double aspect = aspect(new Random(seed));
+					// Neighbouring seeds make Random start with nearly the same number.
+					double aspect = aspect(new Random(seed * 0x9E3779B97F4A7C15L));
 					fs.add(pool.submit(() -> run(torp, salvo, torp.equals("opus") ? 5 : 12, r, aspect, seed, false, real)));
 				}
 				int clean = 0, alive = 0;
@@ -300,7 +318,8 @@ public final class Dodge {
 					if (o.hp > 0)
 						alive++;
 				}
-				real.printf("  %4.0fm %3d/%3d", r, 100 * clean / n, 100 * alive / n);
+				real.printf("  %4.0fm %3d/%3d (%.1f shots, %d%% kill)", r, 100 * clean / n, 100 * alive / n, SHOTS.get() / (double) n,
+						100 * KILLS.get() / Math.max(1, SHOTS.get()));
 			}
 			real.println();
 		}

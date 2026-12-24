@@ -17,7 +17,9 @@ public final class OpusSubmarine implements SubmarineController {
 	private static final double SEARCH_SPEED = 8;
 	private static final double ATTACK_SPEED = 8.5;
 	private static final double ASTERN = -4;
-	private static final double LESSON = Double.parseDouble(System.getProperty("lesson", "250")), LESSON_MAX = 750;
+	/** Ticks on a steady course before an interceptor may be dropped behind us. */
+	private static final int STEADY = 100;
+	private static final double LESSON = 0, LESSON_MAX = 750;
 	/** Spare reach we want before shooting, in metres of tail chase. */
 	private static final double SURE_SHOT = 130;
 	/** Distance an enemy torpedo should fall short by if fired at us right now. */
@@ -174,9 +176,9 @@ public final class OpusSubmarine implements SubmarineController {
 			nextDecision = in.tick() + pace(threats.enemy().isEmpty() ? 25 : 15);
 		}
 		watchCourse(self, in.tick());
-		if (!in.activeSonarReturns().isEmpty() && in.tick() - steadySince > 400) {
+		if (!in.activeSonarReturns().isEmpty()) {
 			Vec3 g = in.groundVelocity();
-			threats.study(steadySince + 50, in.tick(), self.pose().position(), g.x(), g.y());
+			threats.study(in.tick(), self.pose().position(), g.x(), g.y());
 		}
 		if (!meetFire(in, out) && !screenFire(in, out) && !holdFire)
 			fireControl(in, out);
@@ -506,8 +508,8 @@ public final class OpusSubmarine implements SubmarineController {
 		if (near == null || near.distance(me) > 1850)
 			return false;
 		var g = near.guess(me, vx, vy);
-		// Allow a few seconds for measuring its path.
-		double wait = 4;
+		// Allow some time for measuring its path.
+		double wait = tick < standUntil || near.pings > 2 ? 4 : 9;
 		var m = Kinematics.encounter(me.x() + vx * wait, me.y() + vy * wait, vx, vy, h, g.x() + g.vx() * wait,
 				g.y() + g.vy() * wait, g.vx(), g.vy());
 		boolean standing = tick < standUntil;
@@ -726,7 +728,8 @@ public final class OpusSubmarine implements SubmarineController {
 			return false;
 		if (plan.time >= Kinematics.NEVER && plan.closest > 130)
 			return false;
-		if (tick - steadySince < 300 || !tubesClear(self))
+		// The pursuer's path can be told from any manoeuvre of ours, but from now on it has to be a straight one.
+		if (tick - steadySince < STEADY || Math.abs(self.velocity().angular().z()) > 0.008 || !tubesClear(self))
 			return false;
 		Vec3 me = self.pose().position();
 		Vec3 g = in.groundVelocity();
@@ -737,11 +740,11 @@ public final class OpusSubmarine implements SubmarineController {
 			if (tick <= t.screenedUntil || t.lastPing != tick)
 				continue;
 			// Whatever an earlier interceptor did to it, only echoes from after that count.
-			long since = Math.max(steadySince + 100, t.screenedUntil - 125);
-			var line = t.line(since, tick, me, g.x(), g.y(), t.cruise());
-			if (line == null || line.sigma() > 25)
+			long since = Math.max(Math.max(tick - 1500, t.born + 150), t.screenedUntil - 125);
+			var habit = threats.habit(t, since, tick, me, g.x(), g.y(), t.cruise());
+			if (habit == null || habit.line().sigma() > 25)
 				continue;
-			var habit = threats.habit(t, line, since, tick, me, g.x(), g.y());
+			var line = habit.line();
 			Kinematics.Meeting m = null;
 			for (int i = 0; i < 3; i++) {
 				if (m != null)
@@ -833,11 +836,10 @@ public final class OpusSubmarine implements SubmarineController {
 			// Keep one for everyone before anyone gets a second.
 			if (t.lastPing != tick || t.met > 1 || t.met == 1 && self.torpedoesRemaining() <= uncovered)
 				continue;
-			long since = Math.max(steadySince + 50, t.born + 150);
-			var line = t.line(since, tick, me, g.x(), g.y(), ThreatBoard.FRESH);
-			if (line == null)
+			var habit = threats.habit(t, Math.max(tick - 1500, t.born + 150), tick, me, g.x(), g.y(), ThreatBoard.FRESH);
+			if (habit == null)
 				continue;
-			var habit = threats.habit(t, line, since, tick, me, g.x(), g.y());
+			var line = habit.line();
 			Kinematics.Meeting m = null;
 			for (int i = 0; i < 3; i++) {
 				if (m != null)
