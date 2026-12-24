@@ -93,3 +93,8 @@ NavCheck, Chart. codex is easy, claude is slow (CPU), gemini is the hard one.
   `Strand` bench (rest in random hollows): 5 of 64 got out. WADE (v37/v38): route on the real ground at the surface, manoeuvres
   picked by rollout (back up n seconds, then ahead; or stern first), 93 of 96 out unharmed, the other 3 are walled in.
   A 60 m pit (master seed 15, game 9) still holds the sub; it gives up after losing 120 hp there. `stuck.py` finds such games.
+- v38 seeds 10+20+21: 306-5-25, but two won games thrown away by leaving the arena at full health. Cause: rollouts stopped at
+  the first expected hit, so with a torpedo close behind no course was seen to end at the border. v39 keeps watching the border
+  for 45 s after an expected hit. Bench `Dodge -Dterrain=true -Dedge=true`: left the arena 23 -> 0 of 1200, survival unchanged.
+- v39 (final) house seeds 10+20+21+22, league CPU limits: gemini 168-10-14, codex 115-0-13, claude 124-1-3 = 407-11-30 of 448
+  (91%), no own forfeits, no strandings, CPU at most 7.1 s. 3 gemini wins are its own CPU overruns on a loaded machine.
