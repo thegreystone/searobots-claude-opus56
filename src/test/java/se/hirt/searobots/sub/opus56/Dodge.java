@@ -1,0 +1,193 @@
+package se.hirt.searobots.sub.opus56;
+
+import se.hirt.searobots.api.*;
+import se.hirt.searobots.engine.*;
+
+import java.io.*;
+import java.util.*;
+import java.util.concurrent.*;
+
+/** How well does the submarine survive incoming torpedoes when it cannot shoot back? */
+public final class Dodge {
+
+	record Out(int hp, double closest, int hits) {
+	}
+
+	/** Keeps the real controller but tells it the racks are empty. */
+	static final class Unarmed implements SubmarineController {
+		private final SubmarineController inner;
+
+		Unarmed(SubmarineController inner) {
+			this.inner = inner;
+		}
+
+		@Override
+		public void onMatchStart(MatchContext c) {
+			inner.onMatchStart(c);
+		}
+
+		@Override
+		public void onTick(SubmarineInput in, SubmarineOutput out) {
+			inner.onTick(new SubmarineInput() {
+				public long tick() {
+					return in.tick();
+				}
+
+				public double deltaTimeSeconds() {
+					return in.deltaTimeSeconds();
+				}
+
+				public SubmarineState self() {
+					var s = in.self();
+					return new SubmarineState(s.pose(), s.velocity(), s.surgeSpeed(), s.hp(), 0);
+				}
+
+				public EnvironmentSnapshot environment() {
+					return in.environment();
+				}
+
+				public List<SonarContact> sonarContacts() {
+					return in.sonarContacts();
+				}
+
+				public List<SonarContact> activeSonarReturns() {
+					return in.activeSonarReturns();
+				}
+
+				public int activeSonarCooldownTicks() {
+					return in.activeSonarCooldownTicks();
+				}
+
+				public List<ExplosionEvent> explosionEvents() {
+					return in.explosionEvents();
+				}
+			}, out);
+		}
+	}
+
+	/** Pings, shoots a salvo when told to, then sits still. */
+	static final class Gunner implements SubmarineController {
+		final String torp;
+		final int salvo, spacing;
+		final double fuse;
+		int fired;
+		long last = -10000;
+		double heading = Double.NaN;
+
+		Gunner(String torp, int salvo, int spacing, double fuse) {
+			this.torp = torp;
+			this.salvo = salvo;
+			this.spacing = spacing;
+			this.fuse = fuse;
+		}
+
+		@Override
+		public TorpedoController createTorpedoController() {
+			return switch (torp) {
+			case "opus" -> new OpusTorpedo();
+			case "lead" -> new RivalTorpedo(true, true);
+			case "fast" -> new RivalTorpedo(true, false);
+			default -> new RivalTorpedo(false, true);
+			};
+		}
+
+		@Override
+		public void onTick(SubmarineInput in, SubmarineOutput out) {
+			var p = in.self().pose().position();
+			if (Double.isNaN(heading))
+				heading = in.self().pose().heading();
+			Helm.steer(in.self(), heading, p.z(), 0.02, true, true, out);
+			if (in.tick() % 250 == 200)
+				out.activeSonarPing();
+			for (var c : in.activeSonarReturns()) {
+				if (fired >= salvo || c.classification() == SonarContact.Classification.TORPEDO || in.tick() - last < spacing)
+					continue;
+				double flat = Math.sqrt(Math.max(1, c.range() * c.range() - Geo.sq(c.estimatedDepth() - p.z())));
+				var m = new Mission(Mission.Kind.HUNT, in.tick(), p.x() + flat * Math.sin(c.bearing()),
+						p.y() + flat * Math.cos(c.bearing()), c.estimatedDepth(), 0, 0, c.range() * 0.03, p.x(), p.y(), p.z(), 0, 0);
+				out.launchTorpedo(new TorpedoLaunchCommand(c.bearing(), 0, fuse, m.encode()));
+				fired++;
+				last = in.tick();
+			}
+		}
+	}
+
+	static Out run(String torp, int salvo, double fuse, double range, double aspect, long seed, boolean trace, PrintStream real) {
+		var base = GeneratedWorld.flatOcean(-600, -150);
+		var cfg = new MatchConfig(seed, 50, 50 * 420, 2, 8, 1000, 50, 5, 30, -400, -700, base.config().battleArea(), 1500, 10,
+				-30, -1000, 15, base.config().startTime());
+		var world = new GeneratedWorld(cfg, base.terrain(), List.of(), new CurrentField(List.of()),
+				List.of(new Vec3(0, -500, -150), new Vec3(0, range - 500, -200)));
+		var sim = new SimulationLoop();
+		sim.setSpeedMultiplier(1e9);
+		double[] best = {1e9};
+		int[] st = {1000, 0};
+		sim.run(world, List.of(new Gunner(torp, salvo, 250, fuse), new Unarmed(new OpusSubmarine())),
+				List.of(VehicleConfig.submarine(), VehicleConfig.submarine()), List.of(0.0, aspect), new SimulationListener() {
+					@Override
+					public void onTick(long tick, List<SubmarineSnapshot> subs, List<TorpedoSnapshot> torps) {
+						var me = subs.get(1);
+						for (var t : torps)
+							best[0] = Math.min(best[0], HullGeometry.bowDistanceToHull(t, me));
+						if (me.hp() < st[0]) {
+							st[1]++;
+							if (trace)
+								real.printf("  HIT -%d%n", st[0] - me.hp());
+							st[0] = me.hp();
+						}
+						if (trace && tick % 250 == 0) {
+							var p = me.pose().position();
+							real.printf("%5.0f (%.0f,%.0f,%.0f) h%.0f v%.1f %s", tick / 50.0, p.x(), p.y(), p.z(),
+									Math.toDegrees(me.pose().heading()), me.speed(), me.status());
+							for (var t : torps)
+								real.printf(" | %d d%.0f v%.0f z%.0f", t.id() - 1000, HullGeometry.bowDistanceToHull(t, me), t.speed(),
+										t.pose().position().z());
+							real.println();
+						}
+						if (me.hp() <= 0 || (tick > 3000 && torps.isEmpty()))
+							sim.stop();
+					}
+
+					@Override
+					public void onMatchEnd() {
+					}
+				});
+		return new Out(st[0], best[0], st[1]);
+	}
+
+	public static void main(String[] a) throws Exception {
+		PrintStream real = System.out;
+		System.setOut(new PrintStream(OutputStream.nullOutputStream()));
+		if (a.length > 3) {
+			var rng = new Random(Long.parseLong(a[3]));
+			real.println(run(a[0], Integer.parseInt(a[1]), 12, Double.parseDouble(a[2]), rng.nextDouble() * 6.28, Long.parseLong(a[3]), true, real));
+			return;
+		}
+		int n = Integer.parseInt(a[0]);
+		int salvo = Integer.parseInt(a[1]);
+		var pool = Executors.newFixedThreadPool(16);
+		double[] ranges = {800, 1200, 1600, 2000, 2500, 3000};
+		for (String torp : a.length > 2 ? a[2].split(",") : new String[] {"opus", "lead", "fast", "pure"}) {
+			real.printf("%-5s salvo %d untouched%%/alive%% :", torp, salvo);
+			for (double r : ranges) {
+				var fs = new ArrayList<Future<Out>>();
+				for (int i = 0; i < n; i++) {
+					long seed = 300 + i;
+					double aspect = new Random(seed).nextDouble() * 6.28;
+					fs.add(pool.submit(() -> run(torp, salvo, torp.equals("opus") ? 5 : 12, r, aspect, seed, false, real)));
+				}
+				int clean = 0, alive = 0;
+				for (var f : fs) {
+					var o = f.get();
+					if (o.hp == 1000)
+						clean++;
+					if (o.hp > 0)
+						alive++;
+				}
+				real.printf("  %4.0fm %3d/%3d", r, 100 * clean / n, 100 * alive / n);
+			}
+			real.println();
+		}
+		pool.shutdown();
+	}
+}

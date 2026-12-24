@@ -5,5 +5,10 @@ export M2=C:/Users/Marcus/.m2/repository/se/hirt/searobots
 export JH=/c/Java/JDKs/jdk-25.0.2/bin
 export API=$M2/searobots-api/0.1.5/searobots-api-0.1.5.jar
 export ENG=$M2/searobots-engine/0.1.5/searobots-engine-0.1.5.jar
-build() { ( cd $SR && mkdir -p target/dev && $JH/javac --release 25 -proc:none -nowarn -cp "$API;$ENG" -d target/dev $(find src/main/java src/test/java -name '*.java' ! -name '*Test.java') ); }
-run() { ( cd $SR && $JH/java -Xmx6g -XX:+UseParallelGC -Dworlds=$SR/target/worlds -Dfast=${FAST:-true} -cp "$SR/target/dev;$API;$ENG" "$@" ); }
+export PK=se.hirt.searobots.sub.opus56
+# build [name]: compile into target/snap/<name> so running batches keep their own classes
+build() { ( cd $SR && rm -rf target/snap/${1:-dev} && mkdir -p target/snap/${1:-dev} && $JH/javac --release 25 -proc:none -nowarn -cp "$API;$ENG" -d target/snap/${1:-dev} $(find src/main/java src/test/java -name '*.java' ! -name '*Test.java') ); }
+# run <name> <MainClass> args...
+run() { local s=$1 m=$2; shift 2; ( cd $SR && $JH/java -Xmx8g -XX:+UseParallelGC -Dworlds=$SR/target/worlds -Dfast=${FAST:-true} -cp "$SR/target/snap/$s;$API;$ENG" $PK.$m "$@" ); }
+# arena <name> args...: background-friendly arena run, output to target/out/<name>.txt
+arena() { local s=$1; shift; mkdir -p $SR/target/out; run $s Arena --logs $SR/target/logs/$s "$@" > $SR/target/out/$s.txt 2>&1; cat $SR/target/out/$s.txt; }

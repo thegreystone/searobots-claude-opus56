@@ -20,6 +20,10 @@ final class Kinematics {
 
 	/** Result of one evasion rollout. */
 	record Escape(double hitTime, double closest, double groundTime, double endX, double endY) {
+		/** Seconds until something bad happens, NEVER if nothing does. */
+		double survival() {
+			return Math.min(hitTime, groundTime);
+		}
 	}
 
 	/**
@@ -29,6 +33,13 @@ final class Kinematics {
 	static Escape rollout(
 		SubmarineState self, double heading, double throttle, Seabed sea, List<ThreatBoard.Track> threats, long tick,
 		double horizon) {
+		return rollout(self, heading, NEVER, heading, throttle, sea, threats, tick, horizon);
+	}
+
+	/** As above, but changes to a second heading after {@code switchTime} seconds. */
+	static Escape rollout(
+		SubmarineState self, double first, double switchTime, double second, double throttle, Seabed sea,
+		List<ThreatBoard.Track> threats, long tick, double horizon) {
 		Vec3 p = self.pose().position();
 		double x = p.x(), y = p.y(), h = self.pose().heading(), r = self.velocity().angular().z(), v = self.surgeSpeed();
 		int hp = self.hp();
@@ -45,8 +56,8 @@ final class Kinematics {
 		double dt = 1.0, hit = NEVER, closest = NEVER, ground = NEVER;
 		for (double t = dt; t <= horizon; t += dt) {
 			double max = Helm.maxTurnRate(Math.max(v, 1), hp);
-			double want = TorpedoPilot.turnProfile(Geo.turn(h, heading), max, 0.8 * max / SUB_LAG, 4);
-			double steady = Geo.clamp(r + SUB_LAG * (want - r) / 3, -max, max);
+			double want = TorpedoPilot.turnProfile(Geo.turn(h, t < switchTime ? first : second), max, 0.8 * max / SUB_LAG, 5);
+			double steady = Geo.clamp(r + SUB_LAG * (want - r) / 4, -max, max);
 			r += (steady - r) * dt / SUB_LAG;
 			h += r * dt;
 			v += (SURGE_ACCEL * power * throttle - SURGE_DRAG * v * Math.abs(v)) * dt;
@@ -54,7 +65,7 @@ final class Kinematics {
 			x += sx * dt;
 			y += sy * dt;
 			if (ground == NEVER) {
-				double rise = Math.min(p.z() + Math.max(0, t - 4) * Math.max(0.8, 0.16 * v), Seabed.CEILING);
+				double rise = Math.min(p.z() + Math.max(0, t - 8) * Math.max(0.8, 0.18 * v), Seabed.CEILING);
 				if (sea.peak(x, y) + Seabed.CLEARANCE > rise || sea.boundary(x, y) < 130)
 					ground = t;
 			}
@@ -75,7 +86,7 @@ final class Kinematics {
 				if (d < 45 && hit == NEVER)
 					hit = t;
 			}
-			if (hit != NEVER || (n > 0 && !alive))
+			if (hit != NEVER || ground != NEVER || (n > 0 && !alive))
 				break;
 		}
 		return new Escape(hit, closest, ground, x, y);

@@ -205,7 +205,12 @@ public final class Arena {
 				if (only > 0 && g != only)
 					continue;
 				int gg = g;
-				fs.add(pool.submit(() -> play(factory(a), factory(b), gg, seed, minutes, dir != null && trace == 0 ? 10 : trace)));
+				fs.add(pool.submit(() -> {
+					var r = play(factory(a), factory(b), gg, seed, minutes, dir != null && trace == 0 ? 10 : trace);
+					if (dir != null)
+						save(dir, b, r);
+					return r;
+				}));
 			}
 			all.put(b, fs);
 		}
@@ -236,18 +241,6 @@ public final class Arena {
 							r.reason, r.secs, r.hpA, r.hpB, r.firedA, r.firedB, r.forfeit));
 				if (only > 0)
 					real.print(r.log);
-				if (dir != null) {
-					Files.createDirectories(Path.of(dir));
-					var sb = new StringBuilder(r.log);
-					for (var t : r.torps)
-						sb.append(String.format(Locale.ROOT,
-								"TORP %s #%d t=%.0f range=%.0f aspect=%.0f offbow=%.0f vOwn=%.1f vTgt=%.1f closest=%.1f dmg=%.0f fuel=%.0f %s%n",
-								t.owner == 0 ? "A" : "B", t.id, t.born / 50.0, t.range, t.aspect, t.offBow, t.ownSpeed,
-								t.tgtSpeed, t.closest, t.damage, t.fuel, t.fate));
-					sb.append(String.format(Locale.ROOT, "RESULT %s %s %.0fs hp %d/%d%n", r.outcome, r.reason, r.secs, r.hpA, r.hpB));
-					Files.writeString(Path.of(dir, String.format("%s-g%02d-%s.log", e.getKey().replace(':', '_'), r.game, r.outcome)),
-							sb.toString());
-				}
 			}
 			int n = e.getValue().size();
 			real.printf(Locale.ROOT,
@@ -264,6 +257,18 @@ public final class Arena {
 			real.printf(Locale.ROOT, "TOTAL W%d L%d D%d  score %.1f%%%n", tw, tl, td,
 					100.0 * (tw + 0.5 * td) / Math.max(1, tw + tl + td));
 		pool.shutdown();
+	}
+
+	private static void save(String dir, String opponent, Result r) throws java.io.IOException {
+		Files.createDirectories(Path.of(dir));
+		var sb = new StringBuilder(r.log);
+		for (var t : r.torps)
+			sb.append(String.format(Locale.ROOT,
+					"TORP %s #%d t=%.0f range=%.0f aspect=%.0f offbow=%.0f vOwn=%.1f vTgt=%.1f closest=%.1f dmg=%.0f fuel=%.0f %s%n",
+					t.owner == 0 ? "A" : "B", t.id, t.born / 50.0, t.range, t.aspect, t.offBow, t.ownSpeed, t.tgtSpeed,
+					t.closest, t.damage, t.fuel, t.fate));
+		sb.append(String.format(Locale.ROOT, "RESULT %s %s %.0fs hp %d/%d%n", r.outcome, r.reason, r.secs, r.hpA, r.hpB));
+		Files.writeString(Path.of(dir, String.format("%s-g%02d-%s.log", opponent.replace(':', '_'), r.game, r.outcome)), sb.toString());
 	}
 
 	private static int pct(int a, int b) {

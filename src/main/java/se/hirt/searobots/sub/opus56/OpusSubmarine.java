@@ -204,40 +204,75 @@ public final class OpusSubmarine implements SubmarineController {
 	/** Picks the course closest to the wanted one that is safe from ground, border and torpedoes. */
 	private void chooseCourse(
 		SubmarineState self, double want, double wantSpeed, List<ThreatBoard.Track> incoming, long tick) {
-		boolean danger = !incoming.isEmpty();
-		double bestScore = Double.NEGATIVE_INFINITY, bestHeading = want, bestSpeed = wantSpeed, bestHit = 0, bestGround = 0;
-		int steps = danger ? 24 : 36;
+		depth = WORK_DEPTH;
+		if (!incoming.isEmpty()) {
+			escape(self, want, incoming, tick);
+			return;
+		}
+		int steps = 36;
+		double bestScore = Double.NEGATIVE_INFINITY, bestHeading = want, bestGround = 0;
 		for (int k = 0; k < steps; k++) {
 			double offset = (k % 2 == 0 ? 1 : -1) * ((k + 1) / 2) * Geo.TWO_PI / steps;
 			double h = Geo.wrap(want + offset);
-			double throttle = danger ? 1 : Geo.sq(wantSpeed / 15);
-			var e = Kinematics.rollout(self, h, throttle, sea, incoming, tick, danger ? 200 : 90);
-			double score = -Math.abs(offset) * (danger ? 12 : 10) - 6 * Math.abs(Geo.turn(heading, h));
+			var e = Kinematics.rollout(self, h, Geo.sq(wantSpeed / 15), sea, incoming, tick, 90);
+			double score = -10 * Math.abs(offset) - 6 * Math.abs(Geo.turn(heading, h));
 			if (e.groundTime() < 90)
 				score -= 30 + 0.12 * Geo.sq(90 - e.groundTime());
-			if (danger) {
-				if (e.hitTime() < Kinematics.NEVER)
-					score += e.hitTime() - 600;
-				else
-					score += 0.5 * Math.min(400, e.closest());
-			}
 			if (score > bestScore) {
 				bestScore = score;
 				bestHeading = h;
-				bestHit = e.hitTime();
 				bestGround = e.groundTime();
 			}
-			if (!danger && k == 0 && e.groundTime() >= 90)
+			if (k == 0 && e.groundTime() >= 90)
 				break;
 		}
 		heading = bestHeading;
 		// Boxed in: slow down to buy time for the turn.
-		speed = bestGround < 80 ? Math.min(bestSpeed, 5.5) : bestSpeed;
-		if (danger) {
-			speed = 15;
-			status = bestHit < Kinematics.NEVER ? "EVADE " + (int) bestHit : "OUTRUN";
+		speed = bestGround < 80 ? Math.min(wantSpeed, 5.5) : wantSpeed;
+	}
+
+	/**
+	 * Finds the course that postpones trouble the longest. Running aground at full speed is as fatal
+	 * as a torpedo, so both count alike; when the ground is what ends a run, a second leg around it
+	 * is tried as well.
+	 */
+	private void escape(SubmarineState self, double want, List<ThreatBoard.Track> incoming, long tick) {
+		int steps = 24;
+		double bestScore = Double.NEGATIVE_INFINITY, bestHeading = heading, bestTime = 0;
+		for (int k = 0; k < steps; k++) {
+			double h = k * Geo.TWO_PI / steps;
+			var e = Kinematics.rollout(self, h, 1, sea, incoming, tick, 230);
+			double score = escapeScore(e);
+			double time = e.survival();
+			if (e.groundTime() < e.hitTime()) {
+				double at = Math.max(4, e.groundTime() - 32);
+				for (double bend : BENDS) {
+					var f = Kinematics.rollout(self, h, at, h + bend, 1, sea, incoming, tick, 230);
+					double alt = escapeScore(f) - 3;
+					if (alt > score) {
+						score = alt;
+						time = f.survival();
+					}
+				}
+			}
+			score -= 4 * Math.abs(Geo.turn(heading, h)) + 3 * Math.abs(Geo.turn(want, h));
+			if (score > bestScore) {
+				bestScore = score;
+				bestHeading = h;
+				bestTime = time;
+			}
 		}
-		depth = WORK_DEPTH;
+		heading = bestHeading;
+		speed = 15;
+		status = bestTime < Kinematics.NEVER ? "EVADE " + (int) bestTime : "OUTRUN";
+	}
+
+	private static final double[] BENDS = {-1.9, -1.0, 1.0, 1.9};
+
+	private static double escapeScore(Kinematics.Escape e) {
+		if (e.survival() >= Kinematics.NEVER)
+			return 400 + 0.3 * Math.min(500, e.closest());
+		return e.survival();
 	}
 
 	private double headingTo(Vec3 me, long tick, double x, double y) {
