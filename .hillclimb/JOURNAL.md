@@ -97,4 +97,5 @@ NavCheck, Chart. codex is easy, claude is slow (CPU), gemini is the hard one.
   the first expected hit, so with a torpedo close behind no course was seen to end at the border. v39 keeps watching the border
   for 45 s after an expected hit. Bench `Dodge -Dterrain=true -Dedge=true`: left the arena 23 -> 0 of 1200, survival unchanged.
 - v39 (final) house seeds 10+20+21+22, league CPU limits: gemini 168-10-14, codex 115-0-13, claude 124-1-3 = 407-11-30 of 448
-  (91%), no own forfeits, no strandings, CPU at most 7.1 s. 3 gemini wins are its own CPU overruns on a loaded machine.
+  (91%), no own forfeits, no strandings, CPU at most 7.1 s. 3 gemini wins are its own CPU overruns; games 12 and 19
+  of seed 10 overran at the same time in v35, v38 and v39, so it is those maps, not the load on the machine.
