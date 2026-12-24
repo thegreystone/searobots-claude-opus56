@@ -195,14 +195,6 @@ public final class Dodge {
 										t.pose().position().z());
 							real.println();
 						}
-						if (trace && last instanceof OpusSubmarine o && !o.debug.equals(seen)) {
-							seen = o.debug;
-							real.printf("%6.2f %s |", tick / 50.0, seen);
-							for (var t : torps)
-								if (t.ownerId() == 0)
-									real.printf(" %d (%.1f,%.1f,%.1f) v%.2f", t.id() - 1000, t.pose().position().x(), t.pose().position().y(), t.pose().position().z(), t.speed());
-							real.println();
-						}
 						for (var t : torps) {
 							if (t.ownerId() == 1 && fired.add(t.id()))
 								SHOTS.incrementAndGet();

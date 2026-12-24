@@ -118,38 +118,6 @@ final class ThreatBoard {
 		}
 
 		/**
-		 * Straight-line motion since a given tick, assuming a torpedo at a given speed on a collision
-		 * course with a target moving at (vx, vy). Null when there are too few echoes.
-		 */
-		Line line(long since, long now, Vec3 me, double vx, double vy, double speed) {
-			PlanarFilter fit = null;
-			double course = Double.NaN;
-			// The known speed only constrains the direction we expect, so refine that direction first.
-			for (int pass = 0; pass < 3; pass++) {
-				fit = fit(since, now, me, vx, vy, course);
-				if (fit == null)
-					return null;
-				course = Math.atan2(fit.vx, fit.vy);
-			}
-			// Seconds ahead, a small error in speed moves the meeting point more than anything else.
-			double v = speed / Math.hypot(fit.vx, fit.vy);
-			fit.vx *= v;
-			fit.vy *= v;
-			double slope = 0, weight = 0;
-			for (Echo e : echoes) {
-				if (e.tick >= since) {
-					slope = 0.8 * slope + e.slope;
-					weight = 0.8 * weight + 1;
-				}
-			}
-			// On a collision course the height difference shrinks in step with the range.
-			double dx = me.x() - fit.x, dy = me.y() - fit.y;
-			double rise = slope / weight * Math.hypot(dx, dy);
-			double left = Math.max(3, Kinematics.leadTime(dx, dy, vx, vy));
-			return new Line(fit.x, fit.y, me.z() + rise, fit.vx, fit.vy, -rise / left, fit.positionSigma());
-		}
-
-		/**
 		 * Works out how this torpedo steers by running each possible habit backwards through its echoes.
 		 *
 		 * @param line
@@ -264,37 +232,6 @@ final class ThreatBoard {
 			// Some also slow down to turn; only believe what has lasted.
 			double v = Math.max(recentSpeed(3), recentSpeed(5));
 			return v < 19.5 ? Math.max(12, v + 0.8) : Kinematics.TORPEDO_SPEED;
-		}
-
-		private PlanarFilter fit(long since, long now, Vec3 me, double vx, double vy, double course) {
-			PlanarFilter fit = null;
-			long last = 0;
-			int n = 0;
-			for (Echo e : echoes) {
-				if (e.tick < since)
-					continue;
-				if (fit == null) {
-					double b = course;
-					if (Double.isNaN(b)) {
-						double back = (now - e.tick) / 50.0;
-						double dx = me.x() - vx * back - e.x, dy = me.y() - vy * back - e.y;
-						double lead = Kinematics.leadTime(dx, dy, vx, vy);
-						b = Math.atan2(dx + vx * lead, dy + vy * lead);
-					}
-					fit = new PlanarFilter(0.004);
-					fit.initPolar(e.x, e.y, CRUISE * Math.sin(b), CRUISE * Math.cos(b), e.bearing, e.sr, e.sc, 2.5);
-					fit.speed(CRUISE, 0.25, 0, 0);
-				} else {
-					fit.predict((e.tick - last) / 50.0);
-					fit.fix(e.x, e.y, e.bearing, e.sr, e.sc);
-				}
-				last = e.tick;
-				n++;
-			}
-			if (n < 2)
-				return null;
-			fit.predict((now - last) / 50.0);
-			return fit;
 		}
 
 		/** Rough version of {@link #line} from the running track, good enough to see whether a meeting is possible. */

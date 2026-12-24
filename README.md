@@ -15,16 +15,21 @@ studied only through match results, physical events and status text.
   assumes a torpedo was fired right after the last clean ping and keeps an escape route open.
 - **It runs with a plan.** Under attack it simulates plain headings and the shortest channels to distant open water against
   every pursuer, and takes the one that outlasts their fuel.
-- **It shoots torpedoes down.** A pursuer that cannot be outrun flies a predictable line. The submarine measures that line,
-  drops a torpedo that dips under its own hull, idles on the line and detonates as the pursuer draws level.
+- **It shoots torpedoes down.** Torpedoes cannot hear each other, but a homing torpedo flies a predictable path. From its
+  echoes and our own track the submarine works out how the pursuer steers (nose on the target, collision course or even
+  further ahead) and sends an interceptor to a point on that path. Against a pursuer astern the interceptor dips under our
+  own hull, idles on the line and detonates as the pursuer draws level. When there is no room to run, the submarine holds
+  its course and meets the torpedoes head-on.
+- **It keeps off the rocks.** Courses are checked against terrain and border a minute or more ahead; in a dead end it backs
+  out and swings the bow round like a car in a narrow street.
 
 ## Code map (`se.hirt.searobots.sub.opus56`)
 
 | Class | Job |
 |---|---|
 | `OpusSubmarine` | Decisions: search, approach, fire, evade, intercept |
-| `Kinematics` | Forward simulations: escape rollouts, reach of a shot, interceptor ambush |
-| `ThreatBoard` | Tracks all torpedoes, tells ours from theirs, fits pursuer lines |
+| `Kinematics` | Forward simulations: escape rollouts, reach of a shot, interceptor meetings |
+| `ThreatBoard` | Tracks all torpedoes, tells ours from theirs, learns how pursuers steer |
 | `TargetTracker`, `PlanarFilter`, `AxisFilter`, `TurnFilter` | State estimation |
 | `Seabed` | Terrain grid, A* and Dijkstra routes |
 | `Helm` | Rudder, planes and ballast for the submarine |
@@ -39,7 +44,7 @@ mvn -Pcheck       # league rules check
 mvn -Pmatch33     # sample matches
 ```
 
-The benches used during development live next to the tests: `Arena` (headless matches), `Dodge` (evasion), `TorpedoRange`,
+The benches used during development live next to the tests: `Arena` (headless matches), `Dodge` (evasion, in open water or real terrain), `TorpedoRange`,
 `TorpedoGround` and `Reach` (weapon accuracy), `NavCheck` and `HelmCheck` (navigation). `.hillclimb/JOURNAL.md` records what
 was tried and what it was worth; `.hillclimb/env.sh` has the shell helpers.
 

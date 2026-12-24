@@ -70,3 +70,16 @@ NavCheck, Chart. codex is easy, claude is slow (CPU), gemini is the hard one.
 - v28 seeds 5+6, league CPU limits: gemini 41-2-5 / 42-1-3 (2 running), codex 31-0-1 / 30-0-2, claude 32-0-0 / 32-0-0. No forfeits.
 - Duel bench by angle (`angles.sh`, opus pair): 93-100% alive everywhere except 1200 m at 60 deg off the bow (0%):
   too close to run, too oblique to meet head-on.
+- v29: STAND often never fired because the uncertainty limit was only met once the geometry was gone. Combine errors as root sum
+  square, looser limit when the next ping would be too late, learn the steering habit from every enemy torpedo. House seeds
+  5+6: 211-3-10 of 224 (v28 209-3-12).
+- Self-play as opponent (`rival.sh`, `versus.sh`): v28 vs itself 36-37-55 of 128 (no side bias). v31/v32 vs v28 are even within
+  noise. Long opening shots (2500 m+) hit 35-57% against house subs but only 7-14% against ourselves. Demanding a shorter chase
+  after each failed salvo did not help (removed).
+- BENCH TRAP: `new Random(seed)` with consecutive seeds gives nearly the same first number. All "random aspect" Dodge numbers
+  before v33 were one single angle (28 deg off the bow for -Daspect=60, 83 deg for 180). Fixed.
+- Terrain bench (`terrain.sh`, real worlds, random spots): open-water benches are saturated, this one is not. Mean alive over
+  1300/1700/2100/2500 m, opus/fast torpedoes: v28 73/87, v32 80/85, v34 81/86.
+- v33: fit the pursuer against our own recorded track, so no 10 s straight run is needed before the shot. Kill rate per
+  interceptor in terrain 45% -> 65%. v34: with that, looser limits (expected miss 50/45 m, only 60% of the time straight).
+- `mvn -Pcheck verify` silently skips the rules check; run plain `mvn -Pcheck`. env.sh breaks mvn (MSYS path setting).

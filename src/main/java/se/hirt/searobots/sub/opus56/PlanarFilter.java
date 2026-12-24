@@ -143,10 +143,6 @@ final class PlanarFilter {
 		return Math.sqrt(Math.max(0, a + b));
 	}
 
-	double velocitySigma() {
-		return Math.sqrt(Math.max(0, p[10] + p[15] + 2 * manoeuvrePsd * pendingDt));
-	}
-
 	/** Squared normalised distance of a candidate fix from the predicted position. */
 	double mahalanobis2(double mx, double my, double bearing, double sigmaAlong, double sigmaAcross) {
 		flush();

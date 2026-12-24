@@ -19,7 +19,10 @@ public final class OpusSubmarine implements SubmarineController {
 	private static final double ASTERN = -4;
 	/** Ticks on a steady course before an interceptor may be dropped behind us. */
 	private static final int STEADY = 100;
-	private static final double LESSON = 0, LESSON_MAX = 750;
+	/** Part of the time until an interceptor meets its target during which our course still matters. */
+	private static final double STRAIGHT = 0.6;
+	/** Expected miss in metres that is still worth an interceptor: soon, and when it takes longer than half a minute. */
+	private static final double MISS_SOON = 50, MISS_LATER = 45;
 	/** Spare reach we want before shooting, in metres of tail chase. */
 	private static final double SURE_SHOT = 130;
 	/** Distance an enemy torpedo should fall short by if fired at us right now. */
@@ -41,7 +44,6 @@ public final class OpusSubmarine implements SubmarineController {
 	private long lastPing;
 	private long lastShot;
 	private int salvoLeft;
-	String debug = "";
 	/** Test switch: interceptors only. */
 	boolean holdFire;
 	private double steadyHeading;
@@ -54,8 +56,6 @@ public final class OpusSubmarine implements SubmarineController {
 	/** Nanoseconds spent thinking in this match. */
 	private long spent;
 	private long asternUntil;
-	/** Salvos fired at the enemy so far. */
-	private int wasted;
 	private int patrolIndex;
 	private double[] leg;
 	private long legTick;
@@ -109,7 +109,6 @@ public final class OpusSubmarine implements SubmarineController {
 		standUntil = 0;
 		nextStand = 0;
 		asternUntil = 0;
-		wasted = 0;
 		patrolIndex = 0;
 		leg = null;
 		hits = 0;
@@ -323,7 +322,7 @@ public final class OpusSubmarine implements SubmarineController {
 			double facing = Geo.bearing(fx, fy, x, y);
 			double danger = Kinematics.catchMargin(fx, fy, facing, 6, x, y, v * Math.sin(n), v * Math.cos(n), 4, 15);
 			double chance = Kinematics.catchMargin(x, y, n, v, fx, fy, evx, evy, 1.5, 15);
-			double score = Math.min(chance, sureShot()) - 4 * Math.max(0, danger + SAFETY)
+			double score = Math.min(chance, SURE_SHOT) - 4 * Math.max(0, danger + SAFETY)
 					- 60 * Math.abs(Geo.turn(direct, h)) - 25 * Math.abs(Geo.turn(heading, h));
 			if (score > best) {
 				best = score;
@@ -513,7 +512,7 @@ public final class OpusSubmarine implements SubmarineController {
 		var m = Kinematics.encounter(me.x() + vx * wait, me.y() + vy * wait, vx, vy, h, g.x() + g.vx() * wait,
 				g.y() + g.vy() * wait, g.vx(), g.vy());
 		boolean standing = tick < standUntil;
-		return m.miss() < (standing ? 40 : 12) && m.gap() > (standing ? 110 : 140) && m.time() < 45 && Kinematics.canHold(self, h, wait + m.time() + 1, sea);
+		return m.miss() < (standing ? 40 : 12) && m.gap() > (standing ? 110 : 140) && m.time() < 45 && Kinematics.canHold(self, h, wait + STRAIGHT * m.time() + 1, sea);
 	}
 
 	private void follow(SubmarineState self, Plan p, double cruise) {
@@ -668,9 +667,12 @@ public final class OpusSubmarine implements SubmarineController {
 
 	// ── Weapons ──────────────────────────────────────────────────────
 
-	/** Whoever survived a long shot will survive the next one too, so get closer every time. */
-	private double sureShot() {
-		return SURE_SHOT + (hits > 0 ? 0 : Math.min(LESSON_MAX, LESSON * wasted));
+	/** How far off a torpedo may be by then if it steers a little differently from what we think. */
+	private static double spread(ThreatBoard.Habit habit, ThreatBoard.Line line, Vec3 me, Vec3 g, double time) {
+		double less = line.apart(habit.line().bend(me.x(), me.y(), g.x(), g.y(), time, habit.share() - habit.sigma()), time);
+		double more = line.apart(habit.line().bend(me.x(), me.y(), g.x(), g.y(), time, habit.share() + habit.sigma()), time);
+		// One of the two may already have run past us, which says nothing about the path before that.
+		return Math.min(less, more);
 	}
 
 	private void fireControl(SubmarineInput in, SubmarineOutput out) {
@@ -700,8 +702,7 @@ public final class OpusSubmarine implements SubmarineController {
 			return;
 		double margin = Kinematics.catchMargin(me.x(), me.y(), self.pose().heading(), Math.max(0, self.surgeSpeed()),
 				target.plane.x, target.plane.y, target.plane.vx, target.plane.vy, 1.5, 15);
-		if (doomed ? margin > -250 : margin > sureShot() && lineOpen(me)) {
-			wasted++;
+		if (doomed ? margin > -250 : margin > SURE_SHOT && lineOpen(me)) {
 			salvoLeft = Math.min(2, self.torpedoesRemaining());
 			launch(in, out);
 		}
@@ -735,7 +736,7 @@ public final class OpusSubmarine implements SubmarineController {
 		Vec3 g = in.groundVelocity();
 		ThreatBoard.Track prey = null;
 		ThreatBoard.Line course = null;
-		double nearest = 1e9;
+		double nearest = 1e9, hold = 0;
 		for (var t : threats.enemy()) {
 			if (tick <= t.screenedUntil || t.lastPing != tick)
 				continue;
@@ -753,13 +754,12 @@ public final class OpusSubmarine implements SubmarineController {
 						line.vy());
 			}
 			// Waiting makes the meeting more certain, but it also comes closer to us.
-			double bent = line.apart(habit.line().bend(me.x(), me.y(), g.x(), g.y(), m.time(), habit.share() + habit.sigma()),
-					m.time());
+			double bent = spread(habit, line, me, g, m.time());
 			double doubt = Math.hypot(Math.hypot(line.sigma(), 0.3 * m.time()), Math.hypot(bent, m.miss()));
-			if (doubt > (m.time() < 36 ? 36 : 20))
+			if (doubt > (m.time() < 36 ? MISS_SOON : MISS_LATER))
 				continue;
-			if (m.miss() < 18 && m.gap() > 100 && m.time() < 48 && t.distance(me) < nearest
-					&& clearRun(self, m.time() + 1)) {
+			if (m.miss() < 25 && m.gap() > 100 && m.time() < 48 && t.distance(me) < nearest
+					&& clearRun(self, STRAIGHT * m.time() + 1)) {
 				nearest = t.distance(me);
 				prey = t;
 				// Pursuers close the height difference in step with the range.
@@ -767,6 +767,7 @@ public final class OpusSubmarine implements SubmarineController {
 						+ (line.z() - me.z()) * Math.min(1, m.gap() / Math.max(50, Math.hypot(line.x() - me.x(), line.y() - me.y())));
 				course = line.reaching(pass, m.time());
 				t.screenedUntil = tick + (long) (m.time() * 50) + 150;
+				hold = STRAIGHT * m.time();
 			}
 		}
 		if (prey == null)
@@ -781,7 +782,7 @@ public final class OpusSubmarine implements SubmarineController {
 		out.launchTorpedo(new TorpedoLaunchCommand(self.pose().heading(), 0, config.minFuseRadius(), m.encode()));
 		threats.ownLaunch(tick, me, self.pose().heading(), Math.max(0, self.surgeSpeed()), prey);
 		lastShot = tick;
-		holdUntil = Math.max(holdUntil, prey.screenedUntil - 125);
+		holdUntil = Math.max(holdUntil, tick + (long) (50 * hold) + 25);
 		holdHeading = self.pose().heading();
 		holdSpeed = 15;
 		holdDepth = ESCAPE_DEPTH;
@@ -847,8 +848,7 @@ public final class OpusSubmarine implements SubmarineController {
 				m = Kinematics.encounter(me.x(), me.y(), g.x(), g.y(), self.pose().heading(), line.x(), line.y(), line.vx(),
 						line.vy());
 			}
-			double bent = line.apart(habit.line().bend(me.x(), me.y(), g.x(), g.y(), m.time(), habit.share() + habit.sigma()),
-					m.time());
+			double bent = spread(habit, line, me, g, m.time());
 			// Expected miss: what we do not know about its path, plus what the interceptor cannot make up for.
 			double doubt = Math.hypot(Math.hypot(line.sigma(), 0.3 * m.time()), Math.hypot(bent, m.miss()));
 			// Waiting for one more ping sharpens the picture, unless the chance is gone by then.
