@@ -17,3 +17,6 @@ Thumbs.db
 replays/
 *.srl
 *.log
+
+# Logs of the league sparring helper
+.hillclimb/runs/

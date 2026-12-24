@@ -99,3 +99,4 @@ NavCheck, Chart. codex is easy, claude is slow (CPU), gemini is the hard one.
 - v39 (final) house seeds 10+20+21+22, league CPU limits: gemini 168-10-14, codex 115-0-13, claude 124-1-3 = 407-11-30 of 448
   (91%), no own forfeits, no strandings, CPU at most 7.1 s. 3 gemini wins are its own CPU overruns; games 12 and 19
   of seed 10 overran at the same time in v35, v38 and v39, so it is those maps, not the load on the machine.
+- spar.cmd battle --opponents house --games 17 on v39: 50-0-1 (claude 17-0-0, codex 17-0-0, gemini 16-0-1), CPU at most 6.3 s.
