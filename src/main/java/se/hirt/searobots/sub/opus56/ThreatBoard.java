@@ -97,6 +97,8 @@ final class ThreatBoard {
 		Track prey;
 		/** When we last sent an interceptor at this one, and when it should get there. */
 		long screenedUntil = -1;
+		/** Most certain estimate of how far ahead it aims, and how certain. */
+		private double share = 1, shareSigma = PRIOR;
 		/** Interceptors sent to meet it head-on so far. */
 		int met;
 		/** Course and speed of one of our own, as we expect its guidance to steer it. */
@@ -152,8 +154,12 @@ final class ThreatBoard {
 		 *
 		 * @param line
 		 *            where it is now, from {@link #line} over the same period
+		 * @param usual
+		 *            the share to expect
+		 * @param spread
+		 *            how far it may be from that
 		 */
-		Habit habit(Line line, long since, long now, Vec3 me, double vx, double vy) {
+		private Habit habit(Line line, long since, long now, Vec3 me, double vx, double vy, double usual, double spread) {
 			double speed = Math.hypot(line.vx, line.vy);
 			double[] cost = new double[HABITS], xs = new double[HABITS], ys = new double[HABITS];
 			int best = 0;
@@ -185,7 +191,7 @@ final class ThreatBoard {
 						sum += xx * dx * dx + 2 * xy * dx * dy + yy * dy * dy;
 					}
 					if (pass == 2) {
-						cost[k] = sum + Geo.sq((share - 1) / PRIOR);
+						cost[k] = sum + Geo.sq((share - usual) / spread);
 					} else {
 						double det = a * c - b * b;
 						sx += (c * u - b * w) / det;
@@ -201,7 +207,7 @@ final class ThreatBoard {
 			double bow = cost[mid - 1] - 2 * cost[mid] + cost[mid + 1];
 			double off = bow > 1e-6 ? Geo.clamp(0.5 * (cost[mid - 1] - cost[mid + 1]) / bow, -1, 1) : best - mid;
 			double share = (mid + off) * HABIT_STEP;
-			double sigma = bow > 1e-6 ? Math.min(0.8, HABIT_STEP * Math.sqrt(2 / bow)) : 0.8;
+			double sigma = bow > 1e-6 ? Math.min(PRIOR, HABIT_STEP * Math.sqrt(2 / bow)) : PRIOR;
 			return new Habit(share, sigma, new Line(xs[best], ys[best], line.z, line.vx, line.vy, line.vz, line.sigma));
 		}
 
@@ -290,6 +296,8 @@ final class ThreatBoard {
 	final List<Track> tracks = new ArrayList<>();
 	/** Enemy torpedoes we lost contact with but which may still be running. */
 	private final List<Track> ghosts = new ArrayList<>();
+	/** Enemy torpedoes whose steering we got a good look at. */
+	private final List<Track> studied = new ArrayList<>();
 	private long pingTick = -1;
 	private int enemyLaunches;
 	/** Our own position. */
@@ -317,6 +325,41 @@ final class ThreatBoard {
 		double b = Geo.bearing(x, y, me.x(), me.y());
 		t.plane.init(x, y, 20 * Math.sin(b), 20 * Math.cos(b), 1, 1, 0, 1);
 		return t;
+	}
+
+	/**
+	 * How a torpedo steers, given its line over the same period. All torpedoes of one boat tend to
+	 * think alike, so those we have watched before tell what to expect.
+	 */
+	Habit habit(Track t, Line line, long since, long now, Vec3 me, double vx, double vy) {
+		double weight = 1 / (PRIOR * PRIOR), sum = weight;
+		for (Track o : studied) {
+			if (o != t) {
+				double w = 1 / (o.shareSigma * o.shareSigma + 0.1);
+				weight += w;
+				sum += w * o.share;
+			}
+		}
+		var h = t.habit(line, since, now, me, vx, vy, sum / weight, Math.min(PRIOR, Math.sqrt(1 / weight + 0.07)));
+		if (h.sigma < Math.min(0.3, t.shareSigma)) {
+			t.share = h.share;
+			t.shareSigma = h.sigma;
+			if (!studied.contains(t))
+				studied.add(t);
+		}
+		return h;
+	}
+
+	/** Takes note of how the torpedoes around us steer. Only works while we run straight ourselves. */
+	void study(long since, long now, Vec3 me, double vx, double vy) {
+		for (Track t : tracks) {
+			long from = Math.max(since, t.born + 150);
+			if (t.own || t.lastPing != now || t.screenedUntil >= 0 || t.dead())
+				continue;
+			var line = t.line(from, now, me, vx, vy, FRESH);
+			if (line != null && line.sigma < 25)
+				habit(t, line, from, now, me, vx, vy);
+		}
 	}
 
 	/** Lowest plausible number of torpedoes the enemy has fired so far. */

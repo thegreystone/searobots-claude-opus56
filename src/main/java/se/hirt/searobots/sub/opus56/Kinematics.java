@@ -41,6 +41,8 @@ final class Kinematics {
 
 	/** Pursuer distances at which laying an interceptor in its path works out. */
 	private static final double AMBUSH_NEAR = 340, AMBUSH_FAR = 620;
+	/** Cosine of the angle between our course and that of a pursuer up to 40 degrees off our stern. */
+	private static final double ASTERN = 0.965;
 
 	/** A course to follow, as a function of where we are. */
 	interface Course {
@@ -154,7 +156,7 @@ final class Kinematics {
 				border = true;
 			}
 			boolean alive = false;
-			double nearest = NEVER;
+			double nearest = NEVER, behind = 0;
 			for (int i = 0; i < n; i++) {
 				if (fuel[i] <= 0)
 					continue;
@@ -185,7 +187,10 @@ final class Kinematics {
 				double back = Geo.clamp((rx * wx + ry * wy) / (wx * wx + wy * wy + 1e-9), 0, 1);
 				double d = Geo.dist(rx - wx * back, ry - wy * back);
 				closest = Math.min(closest, d);
-				nearest = Math.min(nearest, d);
+				if (d < nearest) {
+					nearest = d;
+					behind = (ux[i] * sx + uy[i] * sy) / Math.max(1, Math.abs(v));
+				}
 				if (d < 40 && hit == NEVER)
 					hit = t;
 			}
@@ -193,7 +198,7 @@ final class Kinematics {
 			straight = Math.abs(r) < 0.012 ? straight + 1 : 0;
 			if (straight == 0)
 				chance = -1;
-			else if (chance < 0 && straight >= 10 && nearest > AMBUSH_NEAR && nearest < AMBUSH_FAR)
+			else if (chance < 0 && straight >= 10 && nearest > AMBUSH_NEAR && nearest < AMBUSH_FAR && behind > ASTERN)
 				chance = t;
 			ambush |= chance >= 0 && t > chance + 32;
 			// The last pursuer running dry is not the end: we still have to go somewhere.
@@ -255,7 +260,14 @@ final class Kinematics {
 				return false;
 		}
 		double x = p.x() + v * seconds * Math.sin(heading), y = p.y() + v * seconds * Math.cos(heading);
-		return wayOut(x, y, heading, 0, v, self.hp(), sea);
+		if (wayOut(x, y, heading, 0, v, self.hp(), sea))
+			return true;
+		// Stopping will do as well: from full speed that takes some 270 m.
+		for (double d = 30; d <= 90 + 14 * v; d += 30) {
+			if (blocked(sea, x + d * Math.sin(heading), y + d * Math.cos(heading), Seabed.CEILING))
+				return false;
+		}
+		return true;
 	}
 
 	/** Is there any course that keeps us off the rocks and inside the arena for the next minute? */

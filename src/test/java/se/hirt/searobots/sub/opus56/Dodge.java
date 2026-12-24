@@ -138,13 +138,21 @@ public final class Dodge {
 				-30, -1000, 15, base.config().startTime());
 		var world = new GeneratedWorld(cfg, base.terrain(), List.of(), new CurrentField(List.of()),
 				List.of(new Vec3(0, -500, -150), new Vec3(0, range - 500, -170)));
+		if (Boolean.getBoolean("terrain")) {
+			var place = place(seed, range);
+			world = place.world;
+			aspect = place.heading;
+		}
 		var sim = new SimulationLoop();
 		sim.setSpeedMultiplier(1e9);
 		double[] best = {1e9};
+		// -Dlist=true: tell what happened in every trial we did not survive.
+		StringBuilder story = Boolean.getBoolean("list") ? new StringBuilder() : null;
 		int[] st = {1000, 0};
 		sim.run(world, List.of(new Gunner(torp, salvo, 250, fuse), defender()),
 				List.of(VehicleConfig.submarine(), VehicleConfig.submarine()), List.of(0.0, aspect), new SimulationListener() {
-					String seen = "";
+					String seen = "", lastWord = "";
+					final Set<Integer> known = new HashSet<>();
 
 					@Override
 					public void onTick(long tick, List<SubmarineSnapshot> subs, List<TorpedoSnapshot> torps) {
@@ -152,6 +160,23 @@ public final class Dodge {
 						for (var t : torps)
 							if (t.ownerId() == 0)
 								best[0] = Math.min(best[0], HullGeometry.bowDistanceToHull(t, me));
+						if (story != null) {
+							String word = me.status().split(" ")[0];
+							if (!word.equals(lastWord)) {
+								story.append(String.format(Locale.ROOT, " %.0f:%s", tick / 50.0, me.status()));
+								lastWord = word;
+							}
+							for (var t : torps)
+								if (t.ownerId() == 1 && known.add(t.id()))
+									story.append(String.format(Locale.ROOT, " %.0f:*SHOT*", tick / 50.0));
+							if (me.hp() < st[0]) {
+								double near = 1e9;
+								for (var t : torps)
+									if (t.ownerId() == 0)
+										near = Math.min(near, HullGeometry.bowDistanceToHull(t, me));
+								story.append(String.format(Locale.ROOT, " %.0f:HIT-%d%s", tick / 50.0, st[0] - me.hp(), near > 60 ? "(ground)" : ""));
+							}
+						}
 						if (me.hp() < st[0]) {
 							st[1]++;
 							if (trace)
@@ -189,7 +214,11 @@ public final class Dodge {
 								}
 							}
 						}
-						if (me.hp() <= 0 || (tick > 3000 && torps.isEmpty()))
+						// Leaving the arena is as good as dead.
+						var spot = me.pose().position();
+						if (Boolean.getBoolean("terrain") && Math.hypot(spot.x(), spot.y()) > 6990)
+							st[0] = 0;
+						if (st[0] <= 0 || (tick > 3000 && torps.isEmpty()))
 							sim.stop();
 					}
 
@@ -197,7 +226,38 @@ public final class Dodge {
 					public void onMatchEnd() {
 					}
 				});
+		if (story != null && st[0] <= 0)
+			synchronized (real) {
+				real.printf("DEAD %s %.0f %d%s%n", torp, range, seed, story);
+			}
 		return new Out(st[0], best[0], st[1]);
+	}
+
+	private record Place(GeneratedWorld world, double heading) {
+	}
+
+	/** Real terrain (-Dterrain=true): a random spot with a gunner at the given range who has a clear line to us. */
+	private static Place place(long seed, double range) {
+		var rng = new Random(seed * 7919 + (long) range);
+		String[] files = new File(System.getProperty("worlds", "target/worlds")).list((d, n) -> n.endsWith(".bin"));
+		Arrays.sort(files);
+		while (true) {
+			String f = files[rng.nextInt(files.length)];
+			var cfg = MatchConfig.withDefaults(Long.parseUnsignedLong(f.substring(0, f.length() - 4), 16)).withMatchDurationTicks(50 * 420);
+			var w = Worlds.get(cfg);
+			for (int i = 0; i < 40; i++) {
+				double r = 6300 * Math.sqrt(rng.nextDouble()), a = rng.nextDouble() * 2 * Math.PI, b = rng.nextDouble() * 2 * Math.PI;
+				double x = r * Math.sin(a), y = r * Math.cos(a), gx = x + range * Math.sin(b), gy = y + range * Math.cos(b);
+				if (Math.hypot(gx, gy) > 6500)
+					continue;
+				boolean open = true;
+				for (double d = -200; d <= range + 200 && open; d += 25)
+					open = w.terrain().elevationAt(x + d * Math.sin(b), y + d * Math.cos(b)) < -190;
+				if (open)
+					return new Place(new GeneratedWorld(cfg, w.terrain(), w.thermalLayers(), w.currentField(),
+							List.of(new Vec3(gx, gy, -140), new Vec3(x, y, -150))), rng.nextDouble() * 2 * Math.PI);
+			}
+		}
 	}
 
 	/** Defender's heading; the gunner is due south. With -Daspect=N it faces the gunner give or take N degrees. */

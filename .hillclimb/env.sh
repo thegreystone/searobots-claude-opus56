@@ -16,3 +16,5 @@ arena() { local s=$1; shift; mkdir -p $SR/target/out; run $s Arena --logs $SR/ta
 variant() { local s=$1 t=$2; shift 2; mkdir -p $SR/target/out; run $s Arena --logs $SR/target/logs/$t "$@" > $SR/target/out/$t.txt 2>&1; head -1 $SR/target/out/$t.txt; }
 # trace <snapshot> <game> <minutes>: one gemini game of seed 1 with probe, to target/g<game>.txt and target/probe<game>.txt
 trace() { ( cd $SR; $JH/java -Xmx4g -Dprobe=target/probe$2.txt -Dworlds=$SR/target/worlds -Dfast=true -cp "$SR/target/snap/$1;$API;$ENG" $PK.Arena --a Probe --b gemini --games 24 --seed 1 --minutes $3 --game $2 > target/g$2.txt 2>&1 ); }
+# rebench <snapshot>: gives an older snapshot the current version of the duel bench, as <snapshot>t
+rebench() { ( cd $SR && rm -rf target/snap/${1}t && cp -r target/snap/$1 target/snap/${1}t && $JH/javac --release 25 -proc:none -nowarn -cp "$API;$ENG;target/snap/${1}t" -d target/snap/${1}t src/test/java/se/hirt/searobots/sub/opus56/Dodge.java ); }
