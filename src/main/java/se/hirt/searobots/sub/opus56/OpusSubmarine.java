@@ -17,6 +17,11 @@ public final class OpusSubmarine implements SubmarineController {
 	private static final double SEARCH_SPEED = 8;
 	private static final double ATTACK_SPEED = 8.5;
 	private static final double ASTERN = -4;
+	/** Creeping out of a hollow among the shoals. */
+	private static final double WADE_SPEED = 3, WADE_BACK = -2.5;
+	private static final int WADE_LOOK = 90;
+	/** Hull points a match may cost us on the ground that way. */
+	private static final int WADE_WEAR = 120;
 	/** Ticks on a steady course before an interceptor may be dropped behind us. */
 	private static final int STEADY = 100;
 	/** Part of the time until an interceptor meets its target during which our course still matters. */
@@ -55,6 +60,10 @@ public final class OpusSubmarine implements SubmarineController {
 	private long standUntil, nextStand;
 	/** Nanoseconds spent thinking in this match. */
 	private long spent;
+	private double[][] wade;
+	private boolean sternFirst, gently;
+	private int scraped, wadeHull;
+	private long afloat, nextWade, wadeMoved, wadeBack;
 	private long asternUntil;
 	private int patrolIndex;
 	private double[] leg;
@@ -109,6 +118,9 @@ public final class OpusSubmarine implements SubmarineController {
 		standUntil = 0;
 		nextStand = 0;
 		asternUntil = 0;
+		wade = null;
+		afloat = 0;
+		scraped = 0;
 		patrolIndex = 0;
 		leg = null;
 		hits = 0;
@@ -185,7 +197,7 @@ public final class OpusSubmarine implements SubmarineController {
 		double v = self.surgeSpeed();
 		double throttle = speed < 0 ? Geo.clamp(0.5 * (speed - v), -1, 0) : Kinematics.throttleFor(speed, v, self.hp());
 		if (in.tick() % 10 == 0 || Double.isNaN(orderedDepth))
-			orderedDepth = safeDepth(self, depth);
+			orderedDepth = wade != null ? wadeDepth(self) : safeDepth(self, depth);
 		Helm.steer(self, heading, orderedDepth, throttle, true, false, out);
 		out.setStatus(status);
 		publish(in, out);
@@ -370,10 +382,13 @@ public final class OpusSubmarine implements SubmarineController {
 		SubmarineState self, double want, double wantSpeed, List<ThreatBoard.Track> incoming, long tick) {
 		depth = WORK_DEPTH;
 		if (!incoming.isEmpty()) {
+			wade = null;
 			escape(self, want, incoming, tick);
 			return;
 		}
 		plan = null;
+		if (wade != null && wading(self, tick))
+			return;
 		if (tick < holdUntil)
 			depth = holdDepth;
 		// Not worth running aground for a torpedo that may not even exist.
@@ -404,9 +419,126 @@ public final class OpusSubmarine implements SubmarineController {
 			}
 		}
 		asternUntil = 0;
+		if (best.ground >= 12 || Math.abs(self.surgeSpeed()) > 0.5)
+			afloat = tick;
+		if (tick - afloat > 1000 && scraped < WADE_WEAR) {
+			// No course and no way back for 20 s: we are lying in a hollow.
+			afloat = tick;
+			Vec3 me = self.pose().position();
+			wade = sea.wade(me.x(), me.y());
+			nextWade = tick;
+			wadeHull = self.hp();
+			wadeMoved = tick;
+			wadeBack = 0;
+			sternFirst = false;
+			if (wade != null && wading(self, tick))
+				return;
+		}
 		heading = best.heading;
 		// Boxed in: slow down to buy time for the turn.
 		speed = best.ground < 12 ? 0 : best.ground < 80 ? Math.min(wantSpeed, 5.5) : wantSpeed;
+	}
+
+	/** Creeps along the way out of a hollow, close to the surface; false once we are through. */
+	private boolean wading(SubmarineState self, long tick) {
+		Vec3 me = self.pose().position();
+		if (sea.open(me.x(), me.y()) || tick - afloat > 45_000) {
+			afloat = tick;
+			wade = null;
+			return false;
+		}
+		// Lying still for the rest of the match beats grinding ourselves to pieces.
+		scraped += Math.max(0, wadeHull - self.hp());
+		wadeHull = self.hp();
+		if (scraped >= WADE_WEAR) {
+			wade = null;
+			return false;
+		}
+		if (Math.abs(self.surgeSpeed()) > 0.3)
+			wadeMoved = tick;
+		if (tick - wadeMoved > 1000) {
+			// Wedged: push the other way for a while, whatever the chart says.
+			wadeMoved = tick;
+			boolean astern = sternFirst || tick < wadeBack;
+			sternFirst = false;
+			wadeBack = astern ? tick : tick + 1500;
+			nextWade = tick + 1500;
+			gently = true;
+		}
+		if (tick >= nextWade) {
+			nextWade = tick + 250;
+			double[][] way = sea.wade(me.x(), me.y());
+			if (way != null)
+				wade = way;
+			// Out stern first where there is no room to turn, otherwise back up as far as the turn needs.
+			double best = wadeScore(self, WADE_LOOK) - (sternFirst ? 0 : 8);
+			boolean stern = true;
+			for (int back = 0; back <= 80; back += back < 20 ? 5 : 10) {
+				double score = wadeScore(self, back) - (!sternFirst && wadeBack > tick == back > 0 ? 0 : 4);
+				if (score > best) {
+					best = score;
+					stern = false;
+					wadeBack = tick + 50 * back;
+				}
+			}
+			sternFirst = stern;
+			gently = best < 25;
+		}
+		int i = ahead(me.x(), me.y(), 0);
+		heading = Geo.wrap(Geo.bearing(me.x(), me.y(), wade[i][0], wade[i][1]) + (sternFirst ? Math.PI : 0));
+		status = "WADE";
+		speed = (sternFirst || tick < wadeBack ? WADE_BACK : WADE_SPEED) * (gently ? 0.5 : 1);
+		return true;
+	}
+
+	/** The point of the way out to steer for: 45 m or more ahead. */
+	private int ahead(double x, double y, int from) {
+		int i = from;
+		while (i < wade.length - 1 && Math.hypot(wade[i][0] - x, wade[i][1] - y) < 45)
+			i++;
+		return i;
+	}
+
+	/**
+	 * Seconds we get along the way out before touching ground if we first back up for a while,
+	 * swinging the bow; {@link #WADE_LOOK} seconds of it means stern first all the way.
+	 */
+	private double wadeScore(SubmarineState self, int back) {
+		Vec3 p = self.pose().position();
+		double x = p.x(), y = p.y(), h = self.pose().heading(), v = self.surgeSpeed(), rate = self.velocity().angular().z();
+		int i = 0;
+		boolean touching = !sea.clears(x, y, h);
+		boolean stern = back == WADE_LOOK;
+		double cost = stern ? 0 : back;
+		for (int t = 0; t < (stern ? WADE_LOOK : back + WADE_LOOK); t++) {
+			v += Geo.clamp((t < back ? WADE_BACK : WADE_SPEED) - v, -0.15, 0.15);
+			i = ahead(x, y, i);
+			double most = Helm.maxTurnRate(v, self.hp());
+			double want = Geo.clamp(0.1 * Geo.turn(h, Geo.bearing(x, y, wade[i][0], wade[i][1]) + (stern ? Math.PI : 0)), -most,
+					most);
+			rate += (want - rate) / 8;
+			h += rate;
+			x += v * Math.sin(h);
+			y += v * Math.cos(h);
+			if (sea.clears(x, y, h))
+				touching = false;
+			else if (!touching || t > 15)
+				return t - 1.3 * cost;
+			if (i == wade.length - 1 && sea.open(x, y))
+				return WADE_LOOK - 0.3 * cost - 0.1 * t;
+		}
+		return WADE_LOOK - 0.3 * cost - 0.05 * Math.hypot(wade[i][0] - x, wade[i][1] - y);
+	}
+
+	/** Just above the ground we are about to cross, but never quite at the surface. */
+	private double wadeDepth(SubmarineState self) {
+		Vec3 p = self.pose().position();
+		double h = self.pose().heading(), top = -5000;
+		for (double s = -60; s <= 90; s += 15)
+			top = Math.max(top, sea.shallowest(p.x() + s * Math.sin(h), p.y() + s * Math.cos(h)));
+		for (int i = 0; i < Math.min(wade.length, 5); i++)
+			top = Math.max(top, sea.shallowest(wade[i][0], wade[i][1]));
+		return Geo.clamp(top + 16, -60, -2);
 	}
 
 	/** A course and how many seconds it stays clear of ground and border. */
@@ -611,7 +743,7 @@ public final class OpusSubmarine implements SubmarineController {
 		double wall = e.groundTime();
 		// Leaving the arena loses even a won match, a torpedo hit only may.
 		if (e.border())
-			return wall - 400;
+			return e.hitTime() < wall ? e.hitTime() - 1.5 * Math.max(0, 60 - wall) : wall - 400;
 		if (wall < Kinematics.NEVER)
 			return wall - 12 - 60 * Geo.clamp((60 - wall) / 30, 0, 1);
 		return e.hitTime() + (defended ? 150 : 0);

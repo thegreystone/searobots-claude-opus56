@@ -316,4 +316,112 @@ final class Seabed {
 		}
 		return field;
 	}
+
+	// ── Wading ───────────────────────────────────────────────────────
+
+	private static final int WADE_SPAN = 141;
+	private static final double WADE_STEP = 20;
+	/** Highest ground the hull slides over at the surface. */
+	private static final double AWASH = -10;
+
+	private boolean[] wide;
+
+	/** Is this deep enough for ordinary running, and part of a large stretch of such water? */
+	boolean open(double x, double y) {
+		if (wide == null) {
+			int n = chartTop.length;
+			wide = new boolean[n];
+			boolean[] seen = new boolean[n];
+			int[] queue = new int[n];
+			for (int first = 0; first < n; first++) {
+				if (seen[first] || chartTop[first] > SHOAL)
+					continue;
+				int head = 0, tail = 0;
+				queue[tail++] = first;
+				seen[first] = true;
+				while (head < tail) {
+					int i = queue[head++], c = i % chartCols;
+					for (int j : new int[] {c > 0 ? i - 1 : -1, c < chartCols - 1 ? i + 1 : -1, i - chartCols, i + chartCols}) {
+						if (j >= 0 && j < n && !seen[j] && chartTop[j] <= SHOAL) {
+							seen[j] = true;
+							queue[tail++] = j;
+						}
+					}
+				}
+				for (int k = 0; k < tail && tail > n / 20; k++)
+					wide[queue[k]] = true;
+			}
+		}
+		return peak(x, y) < SHOAL && wide[chartIndex(x, y)];
+	}
+
+	/** Does the hull, lying at the surface, clear the ground? */
+	boolean clears(double x, double y, double heading) {
+		for (double s = -40; s <= 40; s += 20) {
+			if (shallowest(x + s * Math.sin(heading), y + s * Math.cos(heading)) > AWASH)
+				return false;
+		}
+		return true;
+	}
+
+	/** Highest ground right under the hull. */
+	double shallowest(double x, double y) {
+		double top = -5000;
+		for (int dy = -1; dy <= 1; dy++) {
+			for (int dx = -1; dx <= 1; dx++)
+				top = Math.max(top, terrain.elevationAt(x + 9 * dx, y + 9 * dy));
+		}
+		return top;
+	}
+
+	/**
+	 * Way out of a hollow among the shoals where the ordinary margins leave no course at all: over
+	 * the lowest saddle to the nearest open water, looked up on the real ground instead of the
+	 * neighbourhood peaks. Points are 20 m apart; null when we are walled in.
+	 */
+	double[][] wade(double x, double y) {
+		int n = WADE_SPAN, mid = n / 2;
+		float[] dist = new float[n * n];
+		int[] from = new int[n * n];
+		Arrays.fill(dist, Float.MAX_VALUE);
+		heapSize = 0;
+		int origin = mid * n + mid;
+		dist[origin] = 0;
+		from[origin] = -1;
+		push(0, origin);
+		while (heapSize > 0) {
+			long head = pop();
+			int i = (int) head;
+			float key = Float.intBitsToFloat((int) (head >>> 32));
+			if (key > dist[i])
+				continue;
+			int c = i % n, r = i / n;
+			double px = x + (c - mid) * WADE_STEP, py = y + (r - mid) * WADE_STEP;
+			if (open(px, py) && boundary(px, py) > 200) {
+				var route = new java.util.ArrayList<double[]>();
+				for (int k = i; k >= 0; k = from[k])
+					route.add(new double[] {x + (k % n - mid) * WADE_STEP, y + (k / n - mid) * WADE_STEP});
+				java.util.Collections.reverse(route);
+				return route.toArray(double[][]::new);
+			}
+			for (int dr = -1; dr <= 1; dr++) {
+				for (int dc = -1; dc <= 1; dc++) {
+					int cc = c + dc, rr = r + dr, j = rr * n + cc;
+					if ((dr | dc) == 0 || cc < 0 || rr < 0 || cc >= n || rr >= n)
+						continue;
+					double jx = x + (cc - mid) * WADE_STEP, jy = y + (rr - mid) * WADE_STEP;
+					double top = shallowest(jx, jy);
+					if (top > AWASH || boundary(jx, jy) < 60)
+						continue;
+					float d = key + (dr != 0 && dc != 0 ? 1.4142f : 1f) * (float) (1 + 0.15 * Math.max(0, top + 45));
+					if (d < dist[j]) {
+						dist[j] = d;
+						from[j] = i;
+						push(d, j);
+					}
+				}
+			}
+		}
+		return null;
+	}
 }

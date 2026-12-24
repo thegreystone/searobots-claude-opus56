@@ -83,3 +83,13 @@ NavCheck, Chart. codex is easy, claude is slow (CPU), gemini is the hard one.
 - v33: fit the pursuer against our own recorded track, so no 10 s straight run is needed before the shot. Kill rate per
   interceptor in terrain 45% -> 65%. v34: with that, looser limits (expected miss 50/45 m, only 60% of the time straight).
 - `mvn -Pcheck verify` silently skips the rules check; run plain `mvn -Pcheck`. env.sh breaks mvn (MSYS path setting).
+- v35 (= v36 in play) house seeds 5+6: 208-4-12, level with v28. Seed 10: 104-0-8.
+- Head-to-head against v28, clean runs only: v35 seeds 8+9 29-42-57; v36 seeds 11-14 95-56-105; v36 seeds 8+9 AGAIN 40-37-51;
+  v37 seeds 15-18 80-64-112. All 768 games 244-199-325. The same seeds scored 11 wins apart, so 128 games decide nothing;
+  use 512+ before blaming a change.
+- RUN TRAP: a relaunched batch wrote into the folders of a first launch that was still hanging, so the tally had 82 logs for 64
+  games. Count the logs per tag, use a fresh tag per launch, and check for leftover java processes.
+- v35 gemini seed 10 g48 took 19 s of CPU and sat still for 90 min: stranded in a hollow between shoals, every course "blocked".
+  `Strand` bench (rest in random hollows): 5 of 64 got out. WADE (v37/v38): route on the real ground at the surface, manoeuvres
+  picked by rollout (back up n seconds, then ahead; or stern first), 93 of 96 out unharmed, the other 3 are walled in.
+  A 60 m pit (master seed 15, game 9) still holds the sub; it gives up after losing 120 hp there. `stuck.py` finds such games.

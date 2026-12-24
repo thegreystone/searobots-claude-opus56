@@ -21,7 +21,8 @@ studied only through match results, physical events and status text.
   own hull, idles on the line and detonates as the pursuer draws level. When there is no room to run, the submarine holds
   its course and meets the torpedoes head-on.
 - **It keeps off the rocks.** Courses are checked against terrain and border a minute or more ahead; in a dead end it backs
-  out and swings the bow round like a car in a narrow street.
+  out and swings the bow round like a car in a narrow street. Stranded among shoals, it surfaces and creeps out over the
+  lowest saddle, stern first if there is no room to turn.
 
 ## Code map (`se.hirt.searobots.sub.opus56`)
 

@@ -123,7 +123,8 @@ public final class Dodge {
 	}
 
 	/** Interceptors launched, and how many went off close enough to a torpedo to destroy it. */
-	private static final java.util.concurrent.atomic.AtomicInteger SHOTS = new java.util.concurrent.atomic.AtomicInteger(), KILLS = new java.util.concurrent.atomic.AtomicInteger();
+	private static final java.util.concurrent.atomic.AtomicInteger SHOTS = new java.util.concurrent.atomic.AtomicInteger(), KILLS = new java.util.concurrent.atomic.AtomicInteger(),
+			LEFT = new java.util.concurrent.atomic.AtomicInteger();
 
 	/** Real submarine that may shoot at torpedoes but not at the gunner; or, with -Dunarmed=true, not at all. */
 	static SubmarineController last;
@@ -223,8 +224,12 @@ public final class Dodge {
 						}
 						// Leaving the arena is as good as dead.
 						var spot = me.pose().position();
-						if (Boolean.getBoolean("terrain") && Math.hypot(spot.x(), spot.y()) > 6990)
+						if (Boolean.getBoolean("terrain") && Math.hypot(spot.x(), spot.y()) > 6990) {
 							st[0] = 0;
+							LEFT.incrementAndGet();
+							sim.stop();
+							return;
+						}
 						if (st[0] <= 0 || (tick > 3000 && torps.isEmpty()))
 							sim.stop();
 					}
@@ -253,7 +258,8 @@ public final class Dodge {
 			var cfg = MatchConfig.withDefaults(Long.parseUnsignedLong(f.substring(0, f.length() - 4), 16)).withMatchDurationTicks(50 * 420);
 			var w = Worlds.get(cfg);
 			for (int i = 0; i < 40; i++) {
-				double r = 6300 * Math.sqrt(rng.nextDouble()), a = rng.nextDouble() * 2 * Math.PI, b = rng.nextDouble() * 2 * Math.PI;
+				// -Dedge=true: close to the border
+				double r = Boolean.getBoolean("edge") ? 5700 + 900 * rng.nextDouble() : 6300 * Math.sqrt(rng.nextDouble()), a = rng.nextDouble() * 2 * Math.PI, b = rng.nextDouble() * 2 * Math.PI;
 				double x = r * Math.sin(a), y = r * Math.cos(a), gx = x + range * Math.sin(b), gy = y + range * Math.cos(b);
 				if (Math.hypot(gx, gy) > 6500)
 					continue;
@@ -295,6 +301,7 @@ public final class Dodge {
 			for (double r : ranges) {
 				SHOTS.set(0);
 				KILLS.set(0);
+				LEFT.set(0);
 				var fs = new ArrayList<Future<Out>>();
 				for (int i = 0; i < n; i++) {
 					long seed = 300 + i;
@@ -310,8 +317,8 @@ public final class Dodge {
 					if (o.hp > 0)
 						alive++;
 				}
-				real.printf("  %4.0fm %3d/%3d (%.1f shots, %d%% kill)", r, 100 * clean / n, 100 * alive / n, SHOTS.get() / (double) n,
-						100 * KILLS.get() / Math.max(1, SHOTS.get()));
+				real.printf("  %4.0fm %3d/%3d (%.1f shots, %d%% kill, %d left)", r, 100 * clean / n, 100 * alive / n, SHOTS.get() / (double) n,
+						100 * KILLS.get() / Math.max(1, SHOTS.get()), LEFT.get());
 			}
 			real.println();
 		}

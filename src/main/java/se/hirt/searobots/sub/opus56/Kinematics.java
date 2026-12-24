@@ -24,7 +24,8 @@ final class Kinematics {
 	 * Result of one evasion rollout.
 	 *
 	 * @param border
-	 *            whether {@code groundTime} is about leaving the arena rather than about the seabed
+	 *            whether {@code groundTime} is about leaving the arena rather than about the seabed; that
+	 *            may also be what follows an expected hit
 	 */
 	record Escape(
 		double hitTime, double closest, double groundTime, boolean border, double endX, double endY, boolean ambush) {
@@ -157,7 +158,7 @@ final class Kinematics {
 			}
 			boolean alive = false;
 			double nearest = NEVER, behind = 0;
-			for (int i = 0; i < n; i++) {
+			for (int i = 0; i < n && hit == NEVER; i++) {
 				if (fuel[i] <= 0)
 					continue;
 				alive = true;
@@ -201,8 +202,16 @@ final class Kinematics {
 			else if (chance < 0 && straight >= 10 && nearest > AMBUSH_NEAR && nearest < AMBUSH_FAR && behind > ASTERN)
 				chance = t;
 			ambush |= chance >= 0 && t > chance + 32;
+			// Most expected hits turn out to be near misses, and then it matters where we were heading.
+			if (hit != NEVER) {
+				if (ground != NEVER && !border)
+					ground = NEVER;
+				if (t >= 45 || border)
+					break;
+				continue;
+			}
 			// The last pursuer running dry is not the end: we still have to go somewhere.
-			if (hit != NEVER || ground != NEVER || (n > 0 && !alive && t >= 60))
+			if (ground != NEVER || (n > 0 && !alive && t >= 60))
 				break;
 		}
 		// Surviving the torpedoes is no use if we end up in front of a wall.
