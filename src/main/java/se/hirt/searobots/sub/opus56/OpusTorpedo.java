@@ -19,10 +19,11 @@ final class OpusTorpedo implements TorpedoController {
 	private static final double CRUISE = 22.8;
 	private static final double SURFACE_LIMIT = -4.0;
 	private static final double HALF_NOSE = 2.5;
+	private static final double TURN_PERSISTENCE = 20;
 
 	private final TorpedoPilot pilot = new TorpedoPilot();
-	private final PlanarFilter target = new PlanarFilter(0.5);
-	private final AxisFilter targetZ = new AxisFilter(0.03);
+	private final TurnFilter target = new TurnFilter();
+	private final AxisFilter targetZ = new AxisFilter(0.15);
 	private final PlanarFilter owner = new PlanarFilter(1.0);
 
 	private TerrainMap terrain;
@@ -121,15 +122,17 @@ final class OpusTorpedo implements TorpedoController {
 		double tx = target.x, ty = target.y, tz = Math.min(targetZ.pos, -3);
 		double v = Math.max(input.speed(), CRUISE - 2);
 		double t = 0;
+		double[] moved = {0, 0};
 		for (int i = 0; i < 6; i++) {
-			double ax = tx + (target.vx - driftX) * t - me.x();
-			double ay = ty + (target.vy - driftY) * t - me.y();
-			double az = tz + targetZ.rate * Math.min(t, 8) - me.z();
+			moved = target.ahead(t, TURN_PERSISTENCE * Math.min(1, 12 / Math.max(t, 1)));
+			double ax = tx + moved[0] - driftX * t - me.x();
+			double ay = ty + moved[1] - driftY * t - me.y();
+			double az = tz + targetZ.rate * Math.min(t, 5) - me.z();
 			t = Math.min(200, Math.sqrt(ax * ax + ay * ay + az * az) / v);
 		}
-		double aimX = tx + (target.vx - driftX) * t;
-		double aimY = ty + (target.vy - driftY) * t;
-		double aimZ = Math.min(tz + targetZ.rate * Math.min(t, 8), -3);
+		double aimX = tx + moved[0] - driftX * t;
+		double aimY = ty + moved[1] - driftY * t;
+		double aimZ = Math.min(tz + targetZ.rate * Math.min(t, 5), -3);
 		output.publishTarget(aimX, aimY, aimZ);
 
 		double flat = Math.hypot(aimX - me.x(), aimY - me.y());
@@ -141,7 +144,8 @@ final class OpusTorpedo implements TorpedoController {
 		if (me.z() > SURFACE_LIMIT - 6)
 			pitch = Math.min(pitch, (SURFACE_LIMIT - me.z()) * 0.05);
 
-		pilot.steer(pose, input.velocity(), input.speed(), heading, pitch, output);
+		double calm = Geo.clamp((t - 8) / 20, 0, 1) * Geo.clamp(1.2 - 3 * Math.abs(Geo.turn(pose.heading(), heading)), 0, 1);
+		pilot.steer(pose, input.velocity(), input.speed(), heading, pitch, calm, output);
 		fireAtClosestApproach(input, output, me, ground);
 	}
 
@@ -166,7 +170,9 @@ final class OpusTorpedo implements TorpedoController {
 		if (fixes == 0 || input.tick() - launchTick < 250)
 			return;
 		double miss = hullDistance(me, input.self().heading(), input.self().pitch(), 0, ground);
-		if (miss < 34 && ownerDistance(me) > 90) {
+		// A wide pass is worth another try as long as there is fuel to come around.
+		double worth = (input.tick() - launchTick) / 50.0 < 190 ? 16 : 34;
+		if (miss < worth && ownerDistance(me) > 90) {
 			double soon = hullDistance(me, input.self().heading(), input.self().pitch(), 0.1, ground);
 			if (soon > miss && miss >= previousMiss - 0.05 && miss > 4.5) {
 				output.detonate();

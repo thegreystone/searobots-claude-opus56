@@ -17,12 +17,12 @@ public final class OpusSubmarine implements SubmarineController {
 	private static final double MAX_CATCH_TIME = 200;
 
 	private MatchConfig config;
-	private Seabed sea;
-	private TargetTracker target;
-	private ThreatBoard threats;
+	Seabed sea;
+	TargetTracker target;
+	ThreatBoard threats;
 
-	private double heading;
-	private double speed;
+	double heading;
+	double speed;
 	private double depth;
 	private double orderedDepth;
 	private String status = "";

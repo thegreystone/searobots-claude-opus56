@@ -14,8 +14,8 @@ public final class Zones {
 					while (hi - lo > 10) {
 						double r = (lo + hi) / 2;
 						double h = Math.PI + Math.toRadians(as);
-						double t = Kinematics.catchTime(0, 0, Math.toRadians(off), 8, 0, r, v * Math.sin(h), v * Math.cos(h), 4, 15);
-						if (t < 228)
+						double t = Kinematics.catchTime(0, 0, Math.toRadians(off), 8, 0, r, v * Math.sin(h), v * Math.cos(h), 1.5, 15);
+						if (t < 232)
 							lo = r;
 						else
 							hi = r;

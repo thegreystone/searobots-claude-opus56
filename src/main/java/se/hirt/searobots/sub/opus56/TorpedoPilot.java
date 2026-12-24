@@ -43,20 +43,28 @@ final class TorpedoPilot {
 		return Geo.clamp(Math.asin(s) / FIN_TRAVEL, -maxFin, maxFin);
 	}
 
-	void steer(Pose pose, Velocity velocity, double speed, double heading, double pitch, TorpedoOutput out) {
+	/**
+	 * Steers towards a heading and pitch.
+	 *
+	 * @param calm
+	 *            0 for the tightest response, 1 for slow fins. Fin angle costs speed, so a long chase
+	 *            wants calm hands.
+	 */
+	void steer(
+		Pose pose, Velocity velocity, double speed, double heading, double pitch, double calm, TorpedoOutput out) {
 		double v = Math.max(2, speed);
 		double kYaw = gain(v, cfg.rudderArea(), cfg.rudderArm(), 1.0);
 		double maxYaw = kYaw * 2 * Math.PI * Math.sin(cfg.stallAngle());
 		double yawRate = velocity.angular().z();
-		double wantedYaw = turnProfile(Geo.turn(pose.heading(), heading), maxYaw, 0.75 * maxYaw / YAW_LAG, 1.0);
-		out.setRudder(fin(yawRate + YAW_LAG * (wantedYaw - yawRate) / 0.6, kYaw));
+		double wantedYaw = turnProfile(Geo.turn(pose.heading(), heading), maxYaw, 0.75 * maxYaw / YAW_LAG, 1.0 + 5 * calm);
+		out.setRudder(fin(yawRate + YAW_LAG * (wantedYaw - yawRate) / (0.6 + 3 * calm), kYaw));
 
 		double kPitch = gain(v, cfg.planesArea(), cfg.planesArm(), 1.5);
 		double maxPitch = kPitch * 2 * Math.PI * Math.sin(cfg.stallAngle());
 		double inertia = cfg.massSurge() * cfg.rotationalInertia() * (1.5 + SPEED_DAMPING * v * v);
 		double pitchLag = Geo.clamp(inertia / (cfg.swayDragCoeff() * v), 1.2, 6.0);
 		double pitchRate = velocity.angular().y();
-		double wantedPitch = turnProfile(pitch - pose.pitch(), maxPitch, 0.75 * maxPitch / pitchLag, 0.8);
-		out.setSternPlanes(fin(pitchRate + pitchLag * (wantedPitch - pitchRate) / 0.5, kPitch));
+		double wantedPitch = turnProfile(pitch - pose.pitch(), maxPitch, 0.75 * maxPitch / pitchLag, 0.8 + 4 * calm);
+		out.setSternPlanes(fin(pitchRate + pitchLag * (wantedPitch - pitchRate) / (0.5 + 2 * calm), kPitch));
 	}
 }

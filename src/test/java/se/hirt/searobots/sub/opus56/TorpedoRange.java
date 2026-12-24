@@ -68,6 +68,15 @@ public final class TorpedoRange {
 					@Override
 					public void onTick(long tick, List<SubmarineSnapshot> subs, List<TorpedoSnapshot> torps) {
 						for (var t : torps) {
+							if (TRACE != null && tick % 50 == 0) {
+								var q = t.pose().position();
+								var e = subs.get(1).pose().position();
+								TRACE.printf("%5.0f d%.0f horiz%.0f dz%.0f torp h%.0f p%.0f v%.1f | tgt h%.0f p%.0f v%.1f z%.0f w%.3f%n", tick / 50.0,
+										q.distanceTo(e), Math.hypot(q.x() - e.x(), q.y() - e.y()), q.z() - e.z(),
+										Math.toDegrees(t.pose().heading()), Math.toDegrees(t.pose().pitch()), t.speed(),
+										Math.toDegrees(subs.get(1).pose().heading()), Math.toDegrees(subs.get(1).pose().pitch()),
+										subs.get(1).speed(), e.z(), 0.0);
+							}
 							double d = HullGeometry.bowDistanceToHull(t, subs.get(1));
 							if (d < best[0]) {
 								best[0] = d;
@@ -87,9 +96,21 @@ public final class TorpedoRange {
 		return new Shot(best[2], best[0], best[1], best[3] > 0);
 	}
 
+	static PrintStream TRACE;
+
 	public static void main(String[] a) throws Exception {
 		PrintStream real = System.out;
 		System.setOut(new PrintStream(OutputStream.nullOutputStream()));
+		if (a.length > 2) {
+			TRACE = real;
+			var rng = new Random(7);
+			for (int i = 0; i < Integer.parseInt(a[2]); i++) {
+				double aspect = rng.nextDouble() * 6.283, off = (rng.nextDouble() - 0.5) * 1.2, tz = -60 - rng.nextDouble() * 280;
+				if (i == Integer.parseInt(a[2]) - 1)
+					real.println(run(EvaderBot.Mode.valueOf(a[0]), Double.parseDouble(a[1]), aspect, off, 1000 + i, 1, tz));
+			}
+			return;
+		}
 		int n = a.length > 0 ? Integer.parseInt(a[0]) : 24;
 		int salvo = a.length > 1 ? Integer.parseInt(a[1]) : 1;
 		var pool = Executors.newFixedThreadPool(20);

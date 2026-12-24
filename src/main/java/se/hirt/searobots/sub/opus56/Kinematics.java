@@ -8,8 +8,9 @@ import java.util.List;
 /** Fast forward simulations used to answer "can it catch me?" and "can I catch them?". */
 final class Kinematics {
 
-	static final double TORPEDO_SPEED = 22.7;
+	static final double TORPEDO_SPEED = 23;
 	private static final double TORPEDO_TURN = 0.115;
+	private static final double TORPEDO_LAG = 10;
 	private static final double SUB_LAG = 30;
 	private static final double SURGE_ACCEL = 0.72;
 	private static final double SURGE_DRAG = 0.0032;
@@ -100,13 +101,13 @@ final class Kinematics {
 		double ox, double oy, double heading, double ownSpeed, double x, double y, double vx, double vy, double reaction,
 		double targetTop) {
 		double tx = ox + ownSpeed * 3 * Math.sin(heading), ty = oy + ownSpeed * 3 * Math.cos(heading), th = heading;
-		double tv = ownSpeed + 3, tr = 0;
+		double tv = Math.max(6, ownSpeed), tr = 0;
 		x += vx * 3;
 		y += vy * 3;
 		double v = Math.hypot(vx, vy), h = Math.atan2(vx, vy), r = 0;
 		double dt = 1.0;
-		for (double t = 0; t < 236; t += dt) {
-			if (t >= reaction) {
+		for (double t = 3; t < 243; t += dt) {
+			if (t >= 3 + reaction) {
 				double away = Math.atan2(x - tx, y - ty);
 				double max = Helm.maxTurnRate(Math.max(3, v), 1000);
 				double want = TorpedoPilot.turnProfile(Geo.turn(h, away), max, 0.8 * max / SUB_LAG, 4);
@@ -119,16 +120,17 @@ final class Kinematics {
 			x += sx * dt;
 			y += sy * dt;
 			double dx = x - tx, dy = y - ty;
-			double lead = Math.min(40, Math.hypot(dx, dy) / TORPEDO_SPEED);
+			double lead = Math.min(200, Math.hypot(dx, dy) / (TORPEDO_SPEED - 0.5 * v));
 			double b = Math.atan2(dx + sx * lead, dy + sy * lead);
-			double wantTurn = Geo.clamp(Geo.turn(th, b) * 0.5, -TORPEDO_TURN, TORPEDO_TURN);
-			tr += Geo.clamp(wantTurn - tr, -0.012 * dt, 0.012 * dt);
+			double top = TORPEDO_TURN * Geo.sq(Math.min(1, tv / 17));
+			double wantTurn = TorpedoPilot.turnProfile(Geo.turn(th, b), top, 0.75 * top / TORPEDO_LAG, 3);
+			tr += (Geo.clamp(tr + TORPEDO_LAG * (wantTurn - tr) / 1.5, -top, top) - tr) * dt / TORPEDO_LAG;
 			th += tr * dt;
 			tv += (3.97 - 0.0075 * tv * tv) * dt;
 			tv = Math.min(tv, TORPEDO_SPEED);
 			tx += tv * Math.sin(th) * dt;
 			ty += tv * Math.cos(th) * dt;
-			if (Math.hypot(x - tx, y - ty) < 35)
+			if (Math.hypot(x - tx, y - ty) < 40)
 				return t;
 		}
 		return NEVER;
