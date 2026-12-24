@@ -50,8 +50,8 @@ final class Helm {
 		if (Math.abs(gain) < 1e-5)
 			return 0;
 		double max = Math.abs(gain) * MAX_DEFLECTION;
-		double wanted = TorpedoPilot.turnProfile(headingError, max, 0.8 * max / LAG, 4.0);
-		return Geo.clamp((yawRate + LAG * (wanted - yawRate) / 2.5) / gain, -MAX_DEFLECTION, MAX_DEFLECTION);
+		double wanted = TorpedoPilot.turnProfile(headingError, max, 0.8 * max / LAG, 5.0);
+		return Geo.clamp((yawRate + LAG * (wanted - yawRate) / 4.0) / gain, -MAX_DEFLECTION, MAX_DEFLECTION);
 	}
 
 	/** Steepest pitch the planes can hold at this speed. */
@@ -97,15 +97,17 @@ final class Helm {
 
 		double speed = Math.max(Math.abs(v), 0.5);
 		double limit = maxPitch(speed, hp) * 0.95;
-		double wantedClimb = Math.copySign(Math.min(Math.abs(error) * 0.09, Math.sqrt(0.16 * Math.abs(error))), error);
+		// Climb rate that still leaves room to level out: pitch takes 20 s to reverse.
+		double wantedClimb = Math.copySign(Math.min(Math.abs(error) / 14, Math.sqrt(0.07 * Math.abs(error))), error);
 		double wantedPitch = Geo.clamp(Math.asin(Geo.clamp((wantedClimb - heave) / Math.max(speed, 2), -0.7, 0.7)),
 				-limit, limit);
 		double inertia = HULL.massHeave() * HULL.rotationalInertia() * (1 + 0.05 * v * v);
 		double planeMoment = 0.5 * RHO * v * Math.abs(v) * HULL.planesArea() * HULL.planesArm() * 2 * Math.PI * TRAVEL
 				* controlFactor(hp);
 		double pitchRate = self.velocity().angular().y();
-		double wantedRate = Geo.clamp((wantedPitch - pose.pitch()) * 0.22, -0.05, 0.05);
-		double steady = pitchRate + LAG * (wantedRate - pitchRate) / 3.0;
+		double maxRate = Math.abs(planeMoment) * MAX_DEFLECTION / inertia;
+		double wantedRate = TorpedoPilot.turnProfile(wantedPitch - pose.pitch(), maxRate, 0.7 * maxRate / LAG, 5.0);
+		double steady = pitchRate + LAG * (wantedRate - pitchRate) / 4.0;
 		double moment = steady * inertia + restoring(v) * Math.sin(pose.pitch());
 		double planes = Math.abs(planeMoment) < 1e4 ? 0 : moment / planeMoment;
 		out.setSternPlanes(Geo.clamp(planes, -MAX_DEFLECTION, MAX_DEFLECTION));

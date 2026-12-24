@@ -1,11 +1,10 @@
 package se.hirt.searobots.sub.opus56;
 
 import se.hirt.searobots.api.BattleArea;
-import se.hirt.searobots.api.PathPlanner;
 import se.hirt.searobots.api.TerrainMap;
 import se.hirt.searobots.api.Vec3;
 
-import java.util.List;
+import java.util.Arrays;
 
 /**
  * Terrain questions the submarine asks: how shallow is it near here, is a route open, which way
@@ -22,7 +21,6 @@ final class Seabed {
 
 	final TerrainMap terrain;
 	final BattleArea area;
-	private final PathPlanner planner;
 	private final float[] peaks;
 	private final int cols, rows;
 	private final double cell, x0, y0;
@@ -57,7 +55,7 @@ final class Seabed {
 				peaks[r * cols + c] = top;
 			}
 		}
-		planner = new PathPlanner(terrain, -85.0, 160.0, 100.0);
+		buildChart();
 	}
 
 	/** Highest ground within roughly 40-80 m. */
@@ -83,22 +81,137 @@ final class Seabed {
 		return top;
 	}
 
-	/** Next point to steer for on the way to a goal: the goal itself when the way is open. */
-	double[] leg(Vec3 me, double gx, double gy) {
-		if (peakAlong(me.x(), me.y(), gx, gy) < -75)
-			return new double[] {gx, gy};
-		List<Vec3> path = planner.findPath(me.x(), me.y(), gx, gy, -100);
-		double[] best = null;
-		for (Vec3 p : path) {
-			double d = Math.hypot(p.x() - me.x(), p.y() - me.y());
-			if (best == null) {
-				if (d > 120)
-					best = new double[] {p.x(), p.y()};
-				continue;
+	// ── Route finding ────────────────────────────────────────────────
+
+	/** Ground above this blocks a route. */
+	static final double SHOAL = -64;
+	private static final int CHART_CELL = 2;
+	private int chartCols, chartRows;
+	private double chartStep;
+	private float[] chartCost;
+	private float[] reached;
+	private int[] cameFrom;
+	private long[] heap;
+	private int heapSize;
+
+	private void buildChart() {
+		chartStep = cell * CHART_CELL;
+		chartCols = cols / CHART_CELL + 1;
+		chartRows = rows / CHART_CELL + 1;
+		chartCost = new float[chartCols * chartRows];
+		for (int r = 0; r < chartRows; r++) {
+			for (int c = 0; c < chartCols; c++) {
+				double x = x0 + (c + 0.5) * chartStep, y = y0 + (r + 0.5) * chartStep;
+				double top = -5000;
+				for (int dy = -1; dy <= 0; dy++) {
+					for (int dx = -1; dx <= 0; dx++)
+						top = Math.max(top, peak(x + (dx + 0.5) * cell, y + (dy + 0.5) * cell));
+				}
+				double border = boundary(x, y);
+				float cost = 1 + 2.5f * (float) Geo.clamp((top + 170) / 100, 0, 1);
+				if (top > SHOAL || border < 250)
+					cost = 60;
+				chartCost[r * chartCols + c] = cost;
 			}
-			if (peakAlong(me.x(), me.y(), p.x(), p.y()) < -70)
-				best = new double[] {p.x(), p.y()};
-			else
+		}
+		reached = new float[chartCols * chartRows];
+		cameFrom = new int[chartCols * chartRows];
+		heap = new long[4096];
+	}
+
+	private int chartIndex(double x, double y) {
+		int c = (int) Geo.clamp((x - x0) / chartStep, 0, chartCols - 1);
+		int r = (int) Geo.clamp((y - y0) / chartStep, 0, chartRows - 1);
+		return r * chartCols + c;
+	}
+
+	private double chartX(int i) {
+		return x0 + (i % chartCols + 0.5) * chartStep;
+	}
+
+	private double chartY(int i) {
+		return y0 + (i / chartCols + 0.5) * chartStep;
+	}
+
+	private void push(float key, int node) {
+		if (heapSize == heap.length)
+			heap = Arrays.copyOf(heap, heap.length * 2);
+		long v = ((long) Float.floatToIntBits(key) << 32) | node;
+		int i = heapSize++;
+		while (i > 0) {
+			int parent = (i - 1) >> 1;
+			if (heap[parent] <= v)
+				break;
+			heap[i] = heap[parent];
+			i = parent;
+		}
+		heap[i] = v;
+	}
+
+	private long pop() {
+		long top = heap[0], v = heap[--heapSize];
+		int i = 0;
+		while (true) {
+			int child = 2 * i + 1;
+			if (child >= heapSize)
+				break;
+			if (child + 1 < heapSize && heap[child + 1] < heap[child])
+				child++;
+			if (heap[child] >= v)
+				break;
+			heap[i] = heap[child];
+			i = child;
+		}
+		heap[i] = v;
+		return top;
+	}
+
+	/**
+	 * Next point to steer for on the way to a goal: the goal itself when the way is open, otherwise
+	 * the farthest visible point of an A* route around the shoals.
+	 */
+	double[] leg(Vec3 me, double gx, double gy) {
+		if (peakAlong(me.x(), me.y(), gx, gy) < SHOAL)
+			return new double[] {gx, gy};
+		// Search backwards from the goal so the route can be walked straight from our position.
+		int start = chartIndex(gx, gy), end = chartIndex(me.x(), me.y());
+		Arrays.fill(reached, Float.MAX_VALUE);
+		heapSize = 0;
+		reached[start] = 0;
+		cameFrom[start] = -1;
+		push(0, start);
+		double ex = chartX(end), ey = chartY(end);
+		while (heapSize > 0) {
+			int i = (int) pop();
+			if (i == end)
+				break;
+			int c = i % chartCols, r = i / chartCols;
+			for (int dr = -1; dr <= 1; dr++) {
+				for (int dc = -1; dc <= 1; dc++) {
+					int cc = c + dc, rr = r + dr;
+					if ((dr | dc) == 0 || cc < 0 || rr < 0 || cc >= chartCols || rr >= chartRows)
+						continue;
+					int j = rr * chartCols + cc;
+					float d = reached[i] + (dr != 0 && dc != 0 ? 1.4142f : 1f) * 0.5f * (chartCost[i] + chartCost[j]);
+					if (d < reached[j]) {
+						reached[j] = d;
+						cameFrom[j] = i;
+						push(d + (float) (Math.hypot(chartX(j) - ex, chartY(j) - ey) / chartStep), j);
+					}
+				}
+			}
+		}
+		double[] best = null;
+		int i = end;
+		for (int n = 0; n < 400 && i >= 0; n++) {
+			i = cameFrom[i];
+			if (i < 0)
+				break;
+			double x = chartX(i), y = chartY(i);
+			double d = Math.hypot(x - me.x(), y - me.y());
+			if (best == null ? d > 160 : peakAlong(me.x(), me.y(), x, y) < SHOAL)
+				best = new double[] {x, y};
+			else if (best != null)
 				break;
 		}
 		return best != null ? best : new double[] {gx, gy};

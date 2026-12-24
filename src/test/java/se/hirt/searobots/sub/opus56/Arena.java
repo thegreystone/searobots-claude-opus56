@@ -61,10 +61,11 @@ public final class Arena {
 		boolean swap = game % 2 == 0;
 		int ia = swap ? 1 : 0, ib = 1 - ia;
 		var cfg = MatchConfig.withDefaults(seed).withMatchDurationTicks(minutes * 60 * 50);
-		var world = new WorldGenerator().generate(cfg);
+		var world = Worlds.get(cfg);
 		var sim = new SimulationLoop();
 		sim.setSpeedMultiplier(1e9);
-		sim.setControllerLimits(SimulationLoop.ControllerLimits.leagueDefaults());
+		if (!Boolean.getBoolean("fast"))
+			sim.setControllerLimits(SimulationLoop.ControllerLimits.leagueDefaults());
 		var a = fa.get();
 		var b = fb.get();
 		var log = new StringBuilder();
@@ -185,8 +186,8 @@ public final class Arena {
 		String[] bs = opt.getOrDefault("b", "claude,codex,gemini").split(",");
 		int games = Integer.parseInt(opt.getOrDefault("games", "24"));
 		long master = Long.parseLong(opt.getOrDefault("seed", "1"));
-		int threads = Integer.parseInt(opt.getOrDefault("threads", "22"));
-		int minutes = Integer.parseInt(opt.getOrDefault("minutes", "120"));
+		int threads = Integer.parseInt(opt.getOrDefault("threads", "16"));
+		int minutes = Integer.parseInt(opt.getOrDefault("minutes", "60"));
 		int only = Integer.parseInt(opt.getOrDefault("game", "0"));
 		double trace = Double.parseDouble(opt.getOrDefault("trace", only > 0 ? "10" : "0"));
 		boolean quiet = opt.containsKey("brief");

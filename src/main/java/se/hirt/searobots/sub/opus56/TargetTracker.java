@@ -15,6 +15,7 @@ final class TargetTracker {
 	private boolean valid;
 	private boolean ranged;
 	private long lastHeard = Long.MIN_VALUE / 2;
+	private long lastMachinery = Long.MIN_VALUE / 2;
 	private long lastPing = Long.MIN_VALUE / 2;
 	private long lastBearingUpdate = Long.MIN_VALUE / 2;
 	private double lastBearing = Double.NaN;
@@ -69,7 +70,7 @@ final class TargetTracker {
 	}
 
 	private void absorbBearing(SonarContact c, Vec3 me, long tick, SubmarineInput in) {
-		lastHeard = tick;
+		lastHeard = lastMachinery = tick;
 		lastBearing = c.bearing();
 		lastExcess = c.signalExcess();
 		if (!valid) {
@@ -119,6 +120,11 @@ final class TargetTracker {
 
 	double secondsSinceHeard(long tick) {
 		return (tick - lastHeard) / 50.0;
+	}
+
+	/** Time since we last heard the target itself, as opposed to an echo off its hull. */
+	double secondsSinceMachinery(long tick) {
+		return (tick - lastMachinery) / 50.0;
 	}
 
 	double secondsSincePing(long tick) {

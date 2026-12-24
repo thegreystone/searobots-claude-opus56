@@ -13,7 +13,7 @@ public final class OpusSubmarine implements SubmarineController {
 
 	private static final double WORK_DEPTH = -280;
 	private static final double SEARCH_SPEED = 8;
-	private static final double ATTACK_SPEED = 11;
+	private static final double ATTACK_SPEED = 8.5;
 	private static final double MAX_CATCH_TIME = 200;
 
 	private MatchConfig config;
@@ -24,6 +24,7 @@ public final class OpusSubmarine implements SubmarineController {
 	private double heading;
 	private double speed;
 	private double depth;
+	private double orderedDepth;
 	private String status = "";
 	private boolean started;
 	private long nextDecision;
@@ -33,7 +34,9 @@ public final class OpusSubmarine implements SubmarineController {
 	private int patrolIndex;
 	private double[] leg;
 	private long legTick;
+	private double goalX, goalY;
 	private int hits;
+	private long hitTick;
 	private List<StrategicWaypoint> objectives = List.of();
 	private int objective;
 
@@ -66,6 +69,7 @@ public final class OpusSubmarine implements SubmarineController {
 		patrolIndex = 0;
 		leg = null;
 		hits = 0;
+		hitTick = Long.MIN_VALUE / 2;
 		objective = 0;
 	}
 
@@ -81,6 +85,7 @@ public final class OpusSubmarine implements SubmarineController {
 		Vec3 me = self.pose().position();
 		if (!started) {
 			started = true;
+			orderedDepth = Double.NaN;
 			heading = self.pose().heading();
 			depth = me.z();
 			speed = SEARCH_SPEED;
@@ -88,8 +93,10 @@ public final class OpusSubmarine implements SubmarineController {
 		target.update(in);
 		threats.update(in, target);
 		for (ExplosionEvent e : in.explosionEvents()) {
-			if (e.ownTorpedo() && e.submarineHit() && e.rangeMetres() > 120)
+			if (e.ownTorpedo() && e.submarineHit() && e.rangeMetres() > 60) {
 				hits++;
+				hitTick = in.tick();
+			}
 		}
 
 		if (in.tick() >= nextDecision) {
@@ -101,9 +108,32 @@ public final class OpusSubmarine implements SubmarineController {
 		double v = self.surgeSpeed();
 		double power = 0.3 + 0.7 * Geo.sq(self.hp() / 1000.0);
 		double throttle = Geo.clamp(Geo.sq(speed / 15) / power + 0.5 * (speed - v), 0, 1);
-		Helm.steer(self, heading, safeDepth(self, depth), throttle, true, false, out);
+		if (in.tick() % 10 == 0 || Double.isNaN(orderedDepth))
+			orderedDepth = safeDepth(self, depth);
+		Helm.steer(self, heading, orderedDepth, throttle, true, false, out);
 		out.setStatus(status);
 		publish(in, out);
+	}
+
+	/**
+	 * After a hit the target may be a wreck: silent, yet still echoing our pings. The match ends by
+	 * itself once the water is clear, so hold fire until we hear machinery or enough time has gone.
+	 */
+	private boolean maybeWreck(long tick) {
+		double since = (tick - hitTick) / 50.0;
+		return since < 45 && !(since > 3 && target.secondsSinceMachinery(tick) < 1);
+	}
+
+	/** A torpedo leaves the tube slowly and needs room under it before it can climb. */
+	private boolean tubesClear(SubmarineState self) {
+		Vec3 p = self.pose().position();
+		double h = self.pose().heading();
+		for (double s = 40; s <= 260; s += 20) {
+			double z = p.z() + Math.min(s, 90) * Math.sin(self.pose().pitch());
+			if (sea.terrain.elevationAt(p.x() + s * Math.sin(h), p.y() + s * Math.cos(h)) > z - 14)
+				return false;
+		}
+		return true;
 	}
 
 	// ── Decisions ────────────────────────────────────────────────────
@@ -127,6 +157,10 @@ public final class OpusSubmarine implements SubmarineController {
 			var o = objectives.get(objective);
 			status = "TRANSIT";
 			wantHeading = headingTo(me, tick, o.x(), o.y());
+			wantSpeed = 9;
+		} else if (maybeWreck(tick)) {
+			status = "ASSESS";
+			wantHeading = target.valid() ? Geo.bearing(target.plane.x, target.plane.y, me.x(), me.y()) : heading;
 			wantSpeed = 9;
 		} else if (fresh && target.ranged()) {
 			double brg = Geo.bearing(me.x(), me.y(), target.plane.x, target.plane.y);
@@ -171,33 +205,34 @@ public final class OpusSubmarine implements SubmarineController {
 	private void chooseCourse(
 		SubmarineState self, double want, double wantSpeed, List<ThreatBoard.Track> incoming, long tick) {
 		boolean danger = !incoming.isEmpty();
-		double bestScore = Double.NEGATIVE_INFINITY, bestHeading = want, bestSpeed = wantSpeed, bestHit = 0;
+		double bestScore = Double.NEGATIVE_INFINITY, bestHeading = want, bestSpeed = wantSpeed, bestHit = 0, bestGround = 0;
 		int steps = danger ? 24 : 36;
 		for (int k = 0; k < steps; k++) {
 			double offset = (k % 2 == 0 ? 1 : -1) * ((k + 1) / 2) * Geo.TWO_PI / steps;
 			double h = Geo.wrap(want + offset);
 			double throttle = danger ? 1 : Geo.sq(wantSpeed / 15);
-			var e = Kinematics.rollout(self, h, throttle, sea, incoming, tick, danger ? 200 : 60);
-			double score = -Math.abs(offset) * (danger ? 12 : 10);
-			if (e.groundTime() < 50)
-				score -= 400 + 20 * (50 - e.groundTime());
+			var e = Kinematics.rollout(self, h, throttle, sea, incoming, tick, danger ? 200 : 90);
+			double score = -Math.abs(offset) * (danger ? 12 : 10) - 6 * Math.abs(Geo.turn(heading, h));
+			if (e.groundTime() < 90)
+				score -= 30 + 0.12 * Geo.sq(90 - e.groundTime());
 			if (danger) {
 				if (e.hitTime() < Kinematics.NEVER)
 					score += e.hitTime() - 600;
 				else
 					score += 0.5 * Math.min(400, e.closest());
-				score -= 6 * Math.abs(Geo.turn(heading, h));
 			}
 			if (score > bestScore) {
 				bestScore = score;
 				bestHeading = h;
 				bestHit = e.hitTime();
+				bestGround = e.groundTime();
 			}
-			if (!danger && e.groundTime() >= 60)
+			if (!danger && k == 0 && e.groundTime() >= 90)
 				break;
 		}
 		heading = bestHeading;
-		speed = bestSpeed;
+		// Boxed in: slow down to buy time for the turn.
+		speed = bestGround < 80 ? Math.min(bestSpeed, 5.5) : bestSpeed;
 		if (danger) {
 			speed = 15;
 			status = bestHit < Kinematics.NEVER ? "EVADE " + (int) bestHit : "OUTRUN";
@@ -206,9 +241,13 @@ public final class OpusSubmarine implements SubmarineController {
 	}
 
 	private double headingTo(Vec3 me, long tick, double x, double y) {
-		if (leg == null || tick - legTick > 250) {
+		double age = (tick - legTick) / 50.0;
+		if (leg == null || Math.hypot(x - goalX, y - goalY) > 60 + 8 * age || age > 30
+				|| Math.hypot(leg[0] - me.x(), leg[1] - me.y()) < 220) {
 			leg = sea.leg(me, x, y);
 			legTick = tick;
+			goalX = x;
+			goalY = y;
 		}
 		return Geo.bearing(me.x(), me.y(), leg[0], leg[1]);
 	}
@@ -255,6 +294,12 @@ public final class OpusSubmarine implements SubmarineController {
 		long tick = in.tick();
 		if (self.torpedoesRemaining() == 0 || !target.ranged())
 			return;
+		if (maybeWreck(tick)) {
+			salvoLeft = 0;
+			return;
+		}
+		if (!tubesClear(self))
+			return;
 		if (salvoLeft > 0) {
 			if (tick - lastShot >= 225)
 				launch(in, out);
@@ -294,22 +339,27 @@ public final class OpusSubmarine implements SubmarineController {
 
 	// ── Depth ────────────────────────────────────────────────────────
 
-	/** Deepest-allowed depth given the ground along our track, climbing early enough to clear it. */
+	/**
+	 * Deepest allowed depth given the ground along our track. Depth changes are slow, so rising
+	 * ground more than a kilometre ahead already matters.
+	 */
 	private double safeDepth(SubmarineState self, double wanted) {
 		Vec3 p = self.pose().position();
 		double v = Math.max(2, self.surgeSpeed());
 		double h = self.pose().heading();
-		double turnRate = self.velocity().angular().z();
-		double climb = Math.max(0.8, 0.13 * v);
+		double rate = self.velocity().angular().z();
+		double climb = Math.max(0.8, 0.12 * v);
 		double x = p.x(), y = p.y();
 		double need = sea.peak(x, y) + Seabed.CLEARANCE;
-		double dt = 40 / v;
-		for (int i = 1; i <= 14; i++) {
-			h += Geo.clamp(turnRate * dt, -0.4, 0.4);
-			x += 40 * Math.sin(h);
-			y += 40 * Math.cos(h);
-			double t = i * dt;
-			need = Math.max(need, sea.peak(x, y) + Seabed.CLEARANCE - climb * Math.max(0, t - 6));
+		double step = 40, dt = step / v;
+		double room = target != null && leg != null ? Math.hypot(leg[0] - x, leg[1] - y) + 150 : 1e9;
+		for (double s = step; s <= Math.min(room, 1700); s += step) {
+			double error = Geo.turn(h, heading);
+			rate += (Geo.clamp(error * 0.2, -0.06, 0.06) - rate) * Math.min(1, dt / 12);
+			h += rate * dt;
+			x += step * Math.sin(h);
+			y += step * Math.cos(h);
+			need = Math.max(need, sea.peak(x, y) + Seabed.CLEARANCE - climb * Math.max(0, s / v - 8));
 		}
 		return Geo.clamp(Math.max(wanted, need), -390, -22);
 	}

@@ -179,8 +179,17 @@ final class ThreatBoard {
 					best = t;
 				}
 			}
-			if (best == null)
-				continue;
+			if (best == null) {
+				if (nearOwn(x, y) || flat < 180 && !pendingOwn.isEmpty())
+					continue;
+				// Our own noise can mask a distant torpedo from passive sonar; an echo is proof enough.
+				best = new Track(false, tick);
+				double b = Math.atan2(me.x() - x, me.y() - y);
+				best.plane.initPolar(x, y, 21 * Math.sin(b), 21 * Math.cos(b), c.bearing(), sr, sc, 6);
+				best.depth.init(z, 0, 5, 2);
+				tracks.add(best);
+				enemyLaunches++;
+			}
 			best.plane.fix(x, y, c.bearing(), sr, sc);
 			best.plane.limitSpeed(24.5);
 			best.depth.update(z, Math.max(0.6, 0.021 * c.range()));
@@ -188,6 +197,14 @@ final class ThreatBoard {
 			best.lastPing = best.lastHeard = tick;
 			best.pings++;
 		}
+	}
+
+	private boolean nearOwn(double x, double y) {
+		for (Track t : tracks) {
+			if (t.own && Math.hypot(t.plane.x - x, t.plane.y - y) < 250)
+				return true;
+		}
+		return false;
 	}
 
 	private void removeNearest(double x, double y, boolean own) {
