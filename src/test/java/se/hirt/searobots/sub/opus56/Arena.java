@@ -295,7 +295,7 @@ public final class Arena {
 					"TORP %s #%d t=%.0f range=%.0f aspect=%.0f offbow=%.0f vOwn=%.1f vTgt=%.1f closest=%.1f dmg=%.0f fuel=%.0f %s%n",
 					t.owner == 0 ? "A" : "B", t.id, t.born / 50.0, t.range, t.aspect, t.offBow, t.ownSpeed, t.tgtSpeed,
 					t.closest, t.damage, t.fuel, t.fate));
-		sb.append(String.format(Locale.ROOT, "RESULT %s %s %.0fs hp %d/%d%n", r.outcome, r.reason, r.secs, r.hpA, r.hpB));
+		sb.append(String.format(Locale.ROOT, "RESULT %s %s %.0fs hp %d/%d cpu %dms%n", r.outcome, r.reason, r.secs, r.hpA, r.hpB, r.cpuA));
 		Files.writeString(Path.of(dir, String.format("%s-g%02d-%s.log", opponent.replace(':', '_'), r.game, r.outcome)), sb.toString());
 	}
 

@@ -20,7 +20,9 @@ final class Geo {
 
 	/** Signed smallest rotation that takes heading {@code from} to heading {@code to}. */
 	static double turn(double from, double to) {
-		double d = (to - from) % TWO_PI;
+		double d = to - from;
+		if (d > 9 || d < -9)
+			d %= TWO_PI;
 		if (d > Math.PI)
 			d -= TWO_PI;
 		else if (d < -Math.PI)
@@ -30,6 +32,11 @@ final class Geo {
 
 	static double bearing(double fromX, double fromY, double toX, double toY) {
 		return wrap(Math.atan2(toX - fromX, toY - fromY));
+	}
+
+	/** Plain distance; much cheaper than Math.hypot, which guards against overflow. */
+	static double dist(double dx, double dy) {
+		return Math.sqrt(dx * dx + dy * dy);
 	}
 
 	static double clamp(double v, double lo, double hi) {

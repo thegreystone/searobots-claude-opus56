@@ -43,3 +43,18 @@ NavCheck, Chart. codex is easy, claude is slow (CPU), gemini is the hard one.
 - Escape plans collapsed when the depth keeper was centimetres short of the 24 m clearance: every heading "hit ground in 9 s".
   Hard limit 11 m in rollouts, 24 m stays the comfort margin (v14). Also keep the last torpedoes for interceptors instead of
   firing them all when doomed. v14 gemini, seed 1, first 21 games: 20-0-1.
+- v14 final: gemini seed 1 23-0-1, seed 2 17-3-4, seed 5 (48 games) 40-5-3. 24 games have a noise of +-2 wins: compare on 48.
+- CPU: v14 peaked at 18 s of the 30 s allowance. Trig-free rollouts, re-judging the known plan first and `pace()` (v15) bring
+  a 2 h match to 5-12 s.
+- Head-on interceptors (MEET, v16+): when there is no way out, hold course (STAND) and shoot the torpedoes down in front.
+  Duel bench `-Dsurprise=true -Dwait=500 -Daspect=60`: must commit at once; a sub that starts to turn first is lost. Gate is
+  plan.time < 130 and range < 1850 (v21); 75/1650 was too late (v19), unlimited range costs games that running would win.
+- Interceptors must pass their own sub at a different depth (passZ) and the sub must keep depth while one is out.
+- Border beats ground in badness: leaving is a forfeit even when the enemy is dead.
+- Boxed in while cruising (forfeit): go ASTERN (reverse thrust, 3 m/s) until there is room to turn (v21).
+- v21 gemini seed 5: 43-3-2 (v17: 41-3-4).
+- Torpedoes that misjudge time to impact aim further ahead than a collision course. Habit fit: run lead factors 0..2.5
+  backwards through the last echoes (6 s memory) and keep the best (v22). "fast" bench torpedo: misses 51-74 m -> 36 m.
+- Slow interceptors sag ~8 m below the ordered depth; aim 7 m higher (v23). Duel bench alive % 1200/1500/1800 m:
+  opus 96/100/100, fast 65/18/31 (v21: 81/100/100 and 34/3/15).
+- v22 seed 5, league CPU limits: gemini 42-4-2, codex 27-1-4, claude 31-0-1.

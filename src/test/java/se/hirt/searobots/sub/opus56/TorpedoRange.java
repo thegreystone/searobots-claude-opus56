@@ -46,7 +46,7 @@ public final class TorpedoRange {
 				var g = in.groundVelocity();
 				var m = new Mission(Mission.Kind.HUNT, in.tick(), p.x() + flat * Math.sin(c.bearing()),
 						p.y() + flat * Math.cos(c.bearing()), c.estimatedDepth(), 0, 0, 0, c.range() * 0.03, p.x(), p.y(),
-						p.z(), g.x(), g.y());
+						p.z(), g.x(), g.y(), p.z());
 				out.launchTorpedo(new TorpedoLaunchCommand(c.bearing(), 0, 5, m.encode()));
 				fired++;
 			}

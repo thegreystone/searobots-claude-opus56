@@ -19,6 +19,7 @@ final class OpusTorpedo implements TorpedoController {
 	private static final double CRUISE = 22.8;
 	private static final double SURFACE_LIMIT = -4.0;
 	private static final double HALF_NOSE = 2.5;
+	private static final double SAG = 7;
 	private static final double TURN_PERSISTENCE = 20;
 	private static final double TURN_RADIUS = 210;
 	/** We do not try to pass over ground higher than this. */
@@ -37,7 +38,6 @@ final class OpusTorpedo implements TorpedoController {
 	private double ownerZ;
 	private double previousMiss = Double.MAX_VALUE;
 	private double detour;
-	private double passDepth = Double.NaN;
 	private long nextDetour;
 	private double ownerRange;
 	private long ownerHeard = -1;
@@ -51,7 +51,7 @@ final class OpusTorpedo implements TorpedoController {
 			Vec3 p = context.launchPosition();
 			double h = context.launchHeading();
 			mission = new Mission(Mission.Kind.HUNT, 0, p.x() + 1500 * Math.sin(h), p.y() + 1500 * Math.cos(h), p.z(), 0,
-					0, 0, 800, p.x(), p.y(), p.z(), 0, 0);
+					0, 0, 800, p.x(), p.y(), p.z(), 0, 0, p.z());
 		}
 		double s = Math.max(5, mission.sigma());
 		target.init(mission.x(), mission.y(), mission.vx(), mission.vy(), s * s / 2, s * s / 2, 0, 9);
@@ -75,9 +75,17 @@ final class OpusTorpedo implements TorpedoController {
 
 		output.setThrottle(1.0);
 		output.activeSonarPing();
-		if (mission.kind() == Mission.Kind.SCREEN) {
+		switch (mission.kind()) {
+		case SCREEN -> {
 			screen(input, output);
 			return;
+		}
+		case MEET -> {
+			meet(input, output);
+			return;
+		}
+		case HUNT -> {
+		}
 		}
 		absorbEchoes(input);
 		hunt(input, output);
@@ -103,17 +111,16 @@ final class OpusTorpedo implements TorpedoController {
 		double sub = Math.atan2(mission.ownVx(), mission.ownVy());
 		double astern = -sx * Math.sin(sub) - sy * Math.cos(sub);
 		double clear = clearance(input, Math.hypot(sx, sy));
-		var order = Kinematics.ambush(astern, Math.abs(me.z() - mission.ownZ()) > 14, course, offset);
+		var order = Kinematics.ambush(astern, Math.abs(me.z() - mission.passZ()) < 8, course, offset);
 		double heading = Geo.wrap(order.heading());
 		// Depth they will have when they draw level with us.
 		double pass = Math.max(0, ahead) / Math.max(5, Math.hypot(mission.vx(), mission.vy()) - input.speed());
 		double ez = Math.min(-5, mission.z() + mission.vz() * (t + pass));
 		if (astern < 46) {
-			if (Double.isNaN(passDepth))
-				passDepth = mission.ownZ() + (roomBelow(terrain, mission) ? -Kinematics.DIP : Kinematics.DIP);
-			ez = passDepth;
+			ez = mission.passZ();
 		}
-		double pitch = Geo.clamp(Math.atan2(ez - me.z() - 5 * ground.z(), 35), -0.7, 0.7);
+		// At this crawl it takes a steady nose-up just to hold depth.
+		double pitch = Geo.clamp(Math.atan2(ez + SAG - me.z() - 5 * ground.z(), 35), -0.7, 0.7);
 		pitch = Math.max(pitch, terrainPitch(me, pose.heading(), heading, 1000, Math.min(0, ground.z())));
 		if (me.z() > SURFACE_LIMIT - 6)
 			pitch = Math.min(pitch, (SURFACE_LIMIT - me.z()) * 0.05);
@@ -123,6 +130,38 @@ final class OpusTorpedo implements TorpedoController {
 		// Both charges sit in the nose, so compare nose with nose.
 		double lead = HALF_NOSE * (Math.cos(Geo.turn(course, pose.heading())) - 1);
 		if (input.tick() - launchTick > 125 && ahead + lead < 0.3 && clear > 88)
+			output.detonate();
+	}
+
+	/**
+	 * Interceptor for a torpedo that is still coming towards us: fly to the point where the two paths
+	 * cross and fire at the moment they are closest. Works as long as our submarine holds its course,
+	 * because then the attacker holds its own.
+	 */
+	private void meet(TorpedoInput input, TorpedoOutput output) {
+		var pose = input.self();
+		Vec3 me = pose.position();
+		Vec3 ground = input.groundVelocity();
+		double t = (input.tick() - mission.tick()) * input.deltaTimeSeconds();
+		double vx = mission.vx(), vy = mission.vy(), v = Geo.dist(vx, vy);
+		// Nose to nose, that is where the charges are.
+		double dx = mission.x() + vx * t + HALF_NOSE * vx / v - me.x() - HALF_NOSE * Math.sin(pose.heading());
+		double dy = mission.y() + vy * t + HALF_NOSE * vy / v - me.y() - HALF_NOSE * Math.cos(pose.heading());
+		double wait = Kinematics.meetTime(dx, dy, vx, vy);
+		double heading = Math.atan2(dx + vx * wait, dy + vy * wait);
+		double wx = vx - ground.x(), wy = vy - ground.y();
+		double left = -(dx * wx + dy * wy) / Math.max(1, wx * wx + wy * wy);
+		double ez = Math.min(-5, mission.z() + mission.vz() * (t + Math.max(0, left)));
+		double flat = Math.max(35, 0.6 * input.speed() * Math.max(0, left));
+		double pitch = Geo.clamp(Math.atan2(ez - me.z() - 3 * ground.z(), flat), -0.6, 0.6);
+		pitch = Math.max(pitch, terrainPitch(me, pose.heading(), heading, 1000, Math.min(0, ground.z())));
+		if (me.z() > SURFACE_LIMIT - 6)
+			pitch = Math.min(pitch, (SURFACE_LIMIT - me.z()) * 0.05);
+		pilot.steer(pose, input.velocity(), input.speed(), heading, pitch, 0, output);
+		output.publishTarget(me.x() + dx, me.y() + dy, ez);
+		double sx = me.x() - mission.ownX() - mission.ownVx() * t, sy = me.y() - mission.ownY() - mission.ownVy() * t;
+		double clear = clearance(input, Geo.dist(sx, sy));
+		if (input.tick() - launchTick > 125 && left < 0.01 && clear > 88)
 			output.detonate();
 	}
 
@@ -141,15 +180,6 @@ final class OpusTorpedo implements TorpedoController {
 			ownerHeard = input.tick();
 		}
 		return ownerHeard >= 0 && input.tick() - ownerHeard < 150 ? ownerRange : reckoned;
-	}
-
-	/** Is the water deep enough to dip under the submarine for the next few hundred metres? */
-	static boolean roomBelow(TerrainMap terrain, Mission m) {
-		for (double t = 2; t < 26; t += 2) {
-			if (terrain.elevationAt(m.ownX() + m.ownVx() * t, m.ownY() + m.ownVy() * t) > m.ownZ() - Kinematics.DIP - 16)
-				return false;
-		}
-		return true;
 	}
 
 	private void absorbEchoes(TorpedoInput input) {

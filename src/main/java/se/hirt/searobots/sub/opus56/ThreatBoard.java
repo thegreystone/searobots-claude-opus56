@@ -18,33 +18,55 @@ final class ThreatBoard {
 	static final double FUEL_SECONDS = 240;
 	/** What a torpedo makes in a long chase, small corrections included. */
 	private static final double CRUISE = 22.8;
+	/** Average over its first minute, when it still turns and dives a lot. */
+	static final double FRESH = 22.2;
+
+	private static final int HABITS = 6;
+	private static final double HABIT_STEP = 0.5;
+	private static final double PRIOR = 0.8;
+	private static final double MEMORY = 6;
+
+	/**
+	 * How far ahead of a moving target a torpedo aims, as a multiple of the true lead angle. Zero keeps
+	 * its nose on the target and curves in behind, one is a straight collision course, and those that
+	 * misjudge the time to impact aim further ahead still.
+	 */
+	record Habit(double share, double sigma, Line line) {
+	}
 
 	/** Position and velocity of something running straight. */
 	record Line(double x, double y, double z, double vx, double vy, double vz, double sigma) {
 
 		/**
 		 * The same torpedo's line as it will be after {@code time} seconds, extrapolated back to now.
-		 * Some torpedoes aim ahead of their target and run straight; others keep their nose on it and
-		 * curve in behind. The present heading tells which kind this is.
+		 *
+		 * @param share
+		 *            how far ahead of its target it aims, see {@link Habit}
 		 */
-		Line bend(double mx, double my, double mvx, double mvy, double time) {
-			double speed = Math.hypot(vx, vy), h = Math.atan2(vx, vy);
-			double sight = Math.atan2(mx - x, my - y), ahead = lead(x, y, mx, my, mvx, mvy);
-			double full = Geo.turn(sight, ahead);
-			double share = Math.abs(full) < 0.05 ? 1 : Geo.clamp(Geo.turn(sight, h) / full, 0, 1);
+		Line bend(double mx, double my, double mvx, double mvy, double time, double share) {
+			double speed = Math.hypot(vx, vy);
 			double px = x, py = y, wx = vx, wy = vy, dt = 0.25;
 			for (double t = 0; t < time; t += dt) {
 				double cx = mx + mvx * t, cy = my + mvy * t;
 				if (Math.hypot(cx - px, cy - py) < 60)
 					break;
-				double b = Math.atan2(cx - px, cy - py);
-				double course = b + share * Geo.turn(b, lead(px, py, cx, cy, mvx, mvy));
+				double course = aim(px, py, cx, cy, mvx, mvy, share);
 				wx = speed * Math.sin(course);
 				wy = speed * Math.cos(course);
 				px += wx * dt;
 				py += wy * dt;
 			}
 			return new Line(px - wx * time, py - wy * time, z, wx, wy, vz, sigma);
+		}
+
+		/** Distance between where two lines end up. */
+		double apart(Line o, double time) {
+			return Geo.dist(x + vx * time - o.x - o.vx * time, y + vy * time - o.y - o.vy * time);
+		}
+
+		static double aim(double x, double y, double mx, double my, double mvx, double mvy, double share) {
+			double sight = Math.atan2(mx - x, my - y);
+			return sight + share * Geo.turn(sight, lead(x, y, mx, my, mvx, mvy));
 		}
 
 		/** The same line, but arriving at a given depth. */
@@ -75,6 +97,8 @@ final class ThreatBoard {
 		Track prey;
 		/** When we last sent an interceptor at this one, and when it should get there. */
 		long screenedUntil = -1;
+		/** Interceptors sent to meet it head-on so far. */
+		int met;
 		/** Course and speed of one of our own, as we expect its guidance to steer it. */
 		private double course, speed;
 
@@ -84,15 +108,18 @@ final class ThreatBoard {
 			this.lastHeard = born;
 		}
 
+		/** Seconds it had probably been running when we first noticed it. */
+		private double headStart;
+
 		double fuelLeft(long tick) {
-			return FUEL_SECONDS - (tick - born) / 50.0;
+			return FUEL_SECONDS - headStart - (tick - born) / 50.0;
 		}
 
 		/**
-		 * Straight-line motion since a given tick, assuming a torpedo at cruise speed on a collision
+		 * Straight-line motion since a given tick, assuming a torpedo at a given speed on a collision
 		 * course with a target moving at (vx, vy). Null when there are too few echoes.
 		 */
-		Line line(long since, long now, Vec3 me, double vx, double vy) {
+		Line line(long since, long now, Vec3 me, double vx, double vy, double speed) {
 			PlanarFilter fit = null;
 			double course = Double.NaN;
 			// The known speed only constrains the direction we expect, so refine that direction first.
@@ -103,7 +130,7 @@ final class ThreatBoard {
 				course = Math.atan2(fit.vx, fit.vy);
 			}
 			// Seconds ahead, a small error in speed moves the meeting point more than anything else.
-			double v = cruise() / Math.hypot(fit.vx, fit.vy);
+			double v = speed / Math.hypot(fit.vx, fit.vy);
 			fit.vx *= v;
 			fit.vy *= v;
 			double slope = 0, weight = 0;
@@ -120,8 +147,66 @@ final class ThreatBoard {
 			return new Line(fit.x, fit.y, me.z() + rise, fit.vx, fit.vy, -rise / left, fit.positionSigma());
 		}
 
+		/**
+		 * Works out how this torpedo steers by running each possible habit backwards through its echoes.
+		 *
+		 * @param line
+		 *            where it is now, from {@link #line} over the same period
+		 */
+		Habit habit(Line line, long since, long now, Vec3 me, double vx, double vy) {
+			double speed = Math.hypot(line.vx, line.vy);
+			double[] cost = new double[HABITS], xs = new double[HABITS], ys = new double[HABITS];
+			int best = 0;
+			for (int k = 0; k < HABITS; k++) {
+				double share = k * HABIT_STEP, sx = line.x, sy = line.y;
+				for (int pass = 0; pass < 3; pass++) {
+					double px = sx, py = sy, t = 0;
+					double a = 1e-6, b = 0, c = 1e-6, u = 0, w = 0, sum = 0;
+					for (int i = echoes.size() - 1; i >= 0 && echoes.get(i).tick >= since; i--) {
+						Echo e = echoes.get(i);
+						double back = (now - e.tick) / 50.0;
+						while (t < back - 1e-6) {
+							double dt = Math.min(0.5, back - t);
+							double course = Line.aim(px, py, me.x() - vx * t, me.y() - vy * t, vx, vy, share);
+							px -= speed * Math.sin(course) * dt;
+							py -= speed * Math.cos(course) * dt;
+							t += dt;
+						}
+						double dx = e.x - px, dy = e.y - py, sin = Math.sin(e.bearing), cos = Math.cos(e.bearing);
+						// Many only learn to lead as they go, so what it did lately counts most.
+						double fresh = Math.exp(-back / MEMORY), wr = fresh / (e.sr * e.sr), wc = fresh / (e.sc * e.sc);
+						double xx = wr * sin * sin + wc * cos * cos, yy = wr * cos * cos + wc * sin * sin;
+						double xy = (wr - wc) * sin * cos;
+						a += xx;
+						b += xy;
+						c += yy;
+						u += xx * dx + xy * dy;
+						w += xy * dx + yy * dy;
+						sum += xx * dx * dx + 2 * xy * dx * dy + yy * dy * dy;
+					}
+					if (pass == 2) {
+						cost[k] = sum + Geo.sq((share - 1) / PRIOR);
+					} else {
+						double det = a * c - b * b;
+						sx += (c * u - b * w) / det;
+						sy += (a * w - b * u) / det;
+					}
+				}
+				xs[k] = sx;
+				ys[k] = sy;
+				if (cost[k] < cost[best])
+					best = k;
+			}
+			int mid = Math.max(1, Math.min(HABITS - 2, best));
+			double bow = cost[mid - 1] - 2 * cost[mid] + cost[mid + 1];
+			double off = bow > 1e-6 ? Geo.clamp(0.5 * (cost[mid - 1] - cost[mid + 1]) / bow, -1, 1) : best - mid;
+			double share = (mid + off) * HABIT_STEP;
+			double sigma = bow > 1e-6 ? Math.min(0.8, HABIT_STEP * Math.sqrt(2 / bow)) : 0.8;
+			return new Habit(share, sigma, new Line(xs[best], ys[best], line.z, line.vx, line.vy, line.vz, line.sigma));
+		}
+
 		/** Speed through a long chase; most torpedoes run flat out, some do not. */
-		private double cruise() {
+		double cruise() {
 			int n = echoes.size();
 			double way = 0, time = 0;
 			for (int i = n - 1; i >= 4 && time < 100; i -= 4) {
@@ -161,6 +246,13 @@ final class ThreatBoard {
 				return null;
 			fit.predict((now - last) / 50.0);
 			return fit;
+		}
+
+		/** Rough version of {@link #line} from the running track, good enough to see whether a meeting is possible. */
+		Line guess(Vec3 me, double vx, double vy) {
+			double dx = me.x() - plane.x, dy = me.y() - plane.y, lead = Kinematics.leadTime(dx, dy, vx, vy);
+			double b = Math.atan2(dx + vx * lead, dy + vy * lead);
+			return new Line(plane.x, plane.y, depth.pos, CRUISE * Math.sin(b), CRUISE * Math.cos(b), 0, 50);
 		}
 
 		/** Speed over the last few echoes; NaN when it cannot be told. */
@@ -289,6 +381,7 @@ final class ThreatBoard {
 		if (old != null) {
 			ghosts.remove(old);
 			t.born = old.born;
+			t.headStart = old.headStart;
 		} else {
 			enemyLaunches++;
 		}
@@ -418,6 +511,9 @@ final class ThreatBoard {
 			double b = Math.atan2(me.x() - e.x, me.y() - e.y);
 			t.plane.initPolar(e.x, e.y, 21 * Math.sin(b), 21 * Math.cos(b), e.bearing, e.sr, e.sc, 6);
 			t.depth.init(e.z, 0, 5, 2);
+			// Rather too little than too much: the shooter has moved since, and so may our idea of it.
+			if (target.ranged() && target.sigma() < 200)
+				t.headStart = Math.min(40, Math.max(0, Geo.dist(e.x - target.plane.x, e.y - target.plane.y) - 100) / 30);
 			tracks.add(t);
 			enlist(t, tick);
 			absorb(t, e, tick);

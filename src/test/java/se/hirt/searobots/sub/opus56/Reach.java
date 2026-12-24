@@ -56,7 +56,7 @@ public final class Reach {
 					var g = in.groundVelocity();
 					double x = p.x() + flat * Math.sin(c.bearing()), y = p.y() + flat * Math.cos(c.bearing());
 					var m = new Mission(Mission.Kind.HUNT, in.tick(), x, y, c.estimatedDepth(), log[4], log[5], 0, 60, p.x(),
-							p.y(), p.z(), g.x(), g.y());
+							p.y(), p.z(), g.x(), g.y(), p.z());
 					out.launchTorpedo(new TorpedoLaunchCommand(c.bearing(), 0, 5, m.encode()));
 					fired = true;
 					log[0] = Kinematics.catchTime(p.x(), p.y(), self.pose().heading(), self.surgeSpeed(), log[2], log[3],

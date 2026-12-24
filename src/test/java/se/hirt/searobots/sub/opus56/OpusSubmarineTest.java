@@ -43,7 +43,7 @@ class OpusSubmarineTest {
 
 	@Test
 	void missionSurvivesEncoding() {
-		var m = new Mission(Mission.Kind.SCREEN, 1234, 1.5, -2.5, -80, 3.25, -4.5, 0.5, 12, 7, 8, -60, 1, 2);
+		var m = new Mission(Mission.Kind.SCREEN, 1234, 1.5, -2.5, -80, 3.25, -4.5, 0.5, 12, 7, 8, -60, 1, 2, -82);
 		assertEquals(m, Mission.decode(m.encode()));
 		assertNull(Mission.decode("nonsense"));
 		assertNull(Mission.decode(null));

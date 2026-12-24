@@ -13,12 +13,22 @@ public final class Dodge {
 	record Out(int hp, double closest, int hits) {
 	}
 
-	/** Keeps the real controller but tells it the racks are empty. */
+	/** Keeps the real controller but tells it the racks are empty, or keeps it deaf until -Dwait ticks have passed. */
 	static final class Unarmed implements SubmarineController {
 		private final SubmarineController inner;
+		private final boolean armed = !Boolean.getBoolean("unarmed");
 
 		Unarmed(SubmarineController inner) {
 			this.inner = inner;
+		}
+
+		@Override
+		public TorpedoController createTorpedoController() {
+			return inner.createTorpedoController();
+		}
+
+		private static boolean deaf(SubmarineInput in) {
+			return Boolean.getBoolean("surprise") && in.tick() < Integer.getInteger("wait", 0);
 		}
 
 		@Override
@@ -39,7 +49,7 @@ public final class Dodge {
 
 				public SubmarineState self() {
 					var s = in.self();
-					return new SubmarineState(s.pose(), s.velocity(), s.surgeSpeed(), s.hp(), 0);
+					return new SubmarineState(s.pose(), s.velocity(), s.surgeSpeed(), s.hp(), armed ? s.torpedoesRemaining() : 0);
 				}
 
 				public EnvironmentSnapshot environment() {
@@ -47,11 +57,11 @@ public final class Dodge {
 				}
 
 				public List<SonarContact> sonarContacts() {
-					return in.sonarContacts();
+					return deaf(in) ? List.of() : in.sonarContacts();
 				}
 
 				public List<SonarContact> activeSonarReturns() {
-					return in.activeSonarReturns();
+					return deaf(in) ? List.of() : in.activeSonarReturns();
 				}
 
 				public int activeSonarCooldownTicks() {
@@ -97,14 +107,14 @@ public final class Dodge {
 			if (Double.isNaN(heading))
 				heading = in.self().pose().heading();
 			Helm.steer(in.self(), heading, p.z(), 0.02, true, true, out);
-			if (in.tick() % 250 == 200)
+			if (in.tick() % 250 == 200 && in.tick() >= Integer.getInteger("wait", 0))
 				out.activeSonarPing();
 			for (var c : in.activeSonarReturns()) {
-				if (fired >= salvo || c.classification() == SonarContact.Classification.TORPEDO || in.tick() - last < spacing)
+				if (in.tick() < Integer.getInteger("wait", 0) || fired >= salvo || c.classification() == SonarContact.Classification.TORPEDO || in.tick() - last < spacing)
 					continue;
 				double flat = Math.sqrt(Math.max(1, c.range() * c.range() - Geo.sq(c.estimatedDepth() - p.z())));
 				var m = new Mission(Mission.Kind.HUNT, in.tick(), p.x() + flat * Math.sin(c.bearing()),
-						p.y() + flat * Math.cos(c.bearing()), c.estimatedDepth(), 0, 0, 0, c.range() * 0.03, p.x(), p.y(), p.z(), 0, 0);
+						p.y() + flat * Math.cos(c.bearing()), c.estimatedDepth(), 0, 0, 0, c.range() * 0.03, p.x(), p.y(), p.z(), 0, 0, p.z());
 				out.launchTorpedo(new TorpedoLaunchCommand(c.bearing(), 0, fuse, m.encode()));
 				fired++;
 				last = in.tick();
@@ -119,7 +129,7 @@ public final class Dodge {
 		var sub = new OpusSubmarine();
 		sub.holdFire = true;
 		last = sub;
-		return Boolean.getBoolean("unarmed") ? new Unarmed(sub) : sub;
+		return Boolean.getBoolean("unarmed") || Boolean.getBoolean("surprise") ? new Unarmed(sub) : sub;
 	}
 
 	static Out run(String torp, int salvo, double fuse, double range, double aspect, long seed, boolean trace, PrintStream real) {
@@ -190,25 +200,32 @@ public final class Dodge {
 		return new Out(st[0], best[0], st[1]);
 	}
 
+	/** Defender's heading; the gunner is due south. With -Daspect=N it faces the gunner give or take N degrees. */
+	private static double aspect(Random rng) {
+		int around = Integer.getInteger("aspect", 180);
+		return Math.PI + Math.toRadians(around) * (2 * rng.nextDouble() - 1);
+	}
+
 	public static void main(String[] a) throws Exception {
 		PrintStream real = System.out;
 		System.setOut(new PrintStream(OutputStream.nullOutputStream()));
 		if (a.length > 3) {
 			var rng = new Random(Long.parseLong(a[3]));
-			real.println(run(a[0], Integer.parseInt(a[1]), 12, Double.parseDouble(a[2]), rng.nextDouble() * 6.28, Long.parseLong(a[3]), true, real));
+			real.println(run(a[0], Integer.parseInt(a[1]), 12, Double.parseDouble(a[2]), aspect(rng), Long.parseLong(a[3]), true, real));
 			return;
 		}
 		int n = Integer.parseInt(a[0]);
 		int salvo = Integer.parseInt(a[1]);
 		var pool = Executors.newFixedThreadPool(16);
-		double[] ranges = {800, 1200, 1600, 2000, 2500, 3000};
+		double[] ranges = Arrays.stream(System.getProperty("ranges", "800,1200,1600,2000,2500,3000").split(","))
+				.mapToDouble(Double::parseDouble).toArray();
 		for (String torp : a.length > 2 ? a[2].split(",") : new String[] {"opus", "lead", "fast", "pure"}) {
 			real.printf("%-5s salvo %d untouched%%/alive%% :", torp, salvo);
 			for (double r : ranges) {
 				var fs = new ArrayList<Future<Out>>();
 				for (int i = 0; i < n; i++) {
 					long seed = 300 + i;
-					double aspect = new Random(seed).nextDouble() * 6.28;
+					double aspect = aspect(new Random(seed));
 					fs.add(pool.submit(() -> run(torp, salvo, torp.equals("opus") ? 5 : 12, r, aspect, seed, false, real)));
 				}
 				int clean = 0, alive = 0;

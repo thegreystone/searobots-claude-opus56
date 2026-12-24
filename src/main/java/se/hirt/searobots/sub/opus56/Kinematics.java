@@ -10,6 +10,7 @@ final class Kinematics {
 
 	static final double TORPEDO_SPEED = 23;
 	private static final double TORPEDO_TURN = 0.115;
+	private static final double STEP_SIN = Math.sin(TORPEDO_TURN), STEP_COS = Math.cos(TORPEDO_TURN);
 	private static final double TORPEDO_LAG = 10;
 	private static final double SUB_LAG = 30;
 	private static final double SURGE_ACCEL = 0.72;
@@ -52,7 +53,7 @@ final class Kinematics {
 
 	private static boolean passed(double[][] path, int i, double x, double y) {
 		double dx = x - path[i][0], dy = y - path[i][1];
-		double d = Math.hypot(dx, dy);
+		double d = Geo.dist(dx, dy);
 		if (d < 130)
 			return true;
 		double ux = path[i + 1][0] - path[i][0], uy = path[i + 1][1] - path[i][1];
@@ -91,35 +92,40 @@ final class Kinematics {
 		SubmarineState self, Course course, double speed, double turnSpeed, Seabed sea,
 		List<ThreatBoard.Track> threats, long tick, double horizon) {
 		Vec3 p = self.pose().position();
-		double x = p.x(), y = p.y(), h = self.pose().heading(), r = self.velocity().angular().z(), v = self.surgeSpeed();
+		double x = p.x(), y = p.y(), z = p.z(), h = self.pose().heading(), r = self.velocity().angular().z();
+		double v = self.surgeSpeed();
 		int hp = self.hp();
 		double power = 0.3 + 0.7 * Geo.sq(hp / 1000.0);
 		int n = threats.size();
-		double[] tx = new double[n], ty = new double[n], th = new double[n], fuel = new double[n];
+		// Position, direction of travel and fuel of every pursuer.
+		double[] tx = new double[n], ty = new double[n], ux = new double[n], uy = new double[n], fuel = new double[n];
 		for (int i = 0; i < n; i++) {
 			var t = threats.get(i);
 			tx[i] = t.plane.x;
 			ty[i] = t.plane.y;
-			th[i] = Math.atan2(t.plane.vx, t.plane.vy);
+			double w = Geo.dist(t.plane.vx, t.plane.vy);
+			ux[i] = w < 0.1 ? 0 : t.plane.vx / w;
+			uy[i] = w < 0.1 ? 1 : t.plane.vy / w;
 			fuel[i] = t.fuelLeft(tick) + 4;
 		}
-		double dt = 1.0, hit = NEVER, closest = NEVER, ground = NEVER, ended = 0;
+		double hit = NEVER, closest = NEVER, ground = NEVER, ended = 0;
 		double straight = Math.abs(r) < 0.012 ? 8 : 0, chance = -1;
 		boolean ambush = false;
-		for (double t = dt; t <= horizon; t += dt) {
+		// One-second steps throughout.
+		for (double t = 1; t <= horizon; t++) {
 			ended = t;
 			double max = Helm.maxTurnRate(Math.max(v, 1), hp);
 			double error = Geo.turn(h, course.heading(x, y, t, h));
 			double throttle = throttleFor(Math.abs(error) > BIG_TURN ? turnSpeed : speed, v, hp);
 			double want = TorpedoPilot.turnProfile(error, max, 0.8 * max / SUB_LAG, 5);
 			double steady = Geo.clamp(r + SUB_LAG * (want - r) / 4, -max, max);
-			r += (steady - r) * dt / SUB_LAG;
-			h += r * dt;
-			v += (SURGE_ACCEL * power * throttle - SURGE_DRAG * v * Math.abs(v)) * dt;
+			r += (steady - r) / SUB_LAG;
+			h += r;
+			v += SURGE_ACCEL * power * throttle - SURGE_DRAG * v * Math.abs(v);
 			double sx = v * Math.sin(h), sy = v * Math.cos(h);
-			x += sx * dt;
-			y += sy * dt;
-			double rise = Math.min(p.z() + Math.max(0, t - 8) * Math.max(0.8, 0.18 * v), Seabed.CEILING);
+			x += sx;
+			y += sy;
+			double rise = Math.min(z + Math.max(0, t - 8) * Math.max(0.8, 0.18 * v), Seabed.CEILING);
 			if (blocked(sea, x, y, rise))
 				ground = t;
 			boolean alive = false;
@@ -128,30 +134,43 @@ final class Kinematics {
 				if (fuel[i] <= 0)
 					continue;
 				alive = true;
-				fuel[i] -= dt;
+				fuel[i]--;
 				double dx = x - tx[i], dy = y - ty[i];
 				double lead = leadTime(dx, dy, sx, sy);
-				double b = Math.atan2(dx + sx * lead, dy + sy * lead);
-				th[i] += Geo.clamp(Geo.turn(th[i], b), -TORPEDO_TURN * dt, TORPEDO_TURN * dt);
-				double ux = TORPEDO_SPEED * Math.sin(th[i]), uy = TORPEDO_SPEED * Math.cos(th[i]);
-				tx[i] += ux * dt;
-				ty[i] += uy * dt;
+				double gx = dx + sx * lead, gy = dy + sy * lead, g = Geo.dist(gx, gy) + 1e-9;
+				gx /= g;
+				gy /= g;
+				// Sine of the angle still to turn; positive to the right.
+				double side = gx * uy[i] - gy * ux[i];
+				if (gx * ux[i] + gy * uy[i] > 0 && Math.abs(side) <= STEP_SIN) {
+					ux[i] = gx;
+					uy[i] = gy;
+				} else {
+					double s = side < 0 ? -STEP_SIN : STEP_SIN, a = ux[i];
+					ux[i] = a * STEP_COS + uy[i] * s;
+					uy[i] = uy[i] * STEP_COS - a * s;
+				}
+				double wx = TORPEDO_SPEED * ux[i], wy = TORPEDO_SPEED * uy[i];
+				tx[i] += wx;
+				ty[i] += wy;
 				// Closest approach within the step, both sides moving in straight lines.
-				double rx = x - tx[i], ry = y - ty[i], wx = sx - ux, wy = sy - uy;
-				double back = Geo.clamp((rx * wx + ry * wy) / (wx * wx + wy * wy + 1e-9), 0, dt);
-				double d = Math.hypot(rx - wx * back, ry - wy * back);
+				double rx = x - tx[i], ry = y - ty[i];
+				wx = sx - wx;
+				wy = sy - wy;
+				double back = Geo.clamp((rx * wx + ry * wy) / (wx * wx + wy * wy + 1e-9), 0, 1);
+				double d = Geo.dist(rx - wx * back, ry - wy * back);
 				closest = Math.min(closest, d);
 				nearest = Math.min(nearest, d);
 				if (d < 40 && hit == NEVER)
 					hit = t;
 			}
 			// A straight stretch with the pursuer at the right distance is room for an interceptor.
-			straight = Math.abs(r) < 0.012 ? straight + dt : 0;
+			straight = Math.abs(r) < 0.012 ? straight + 1 : 0;
 			if (straight == 0)
 				chance = -1;
 			else if (chance < 0 && straight >= 10 && nearest > AMBUSH_NEAR && nearest < AMBUSH_FAR)
 				chance = t;
-			ambush |= chance >= 0 && t > chance + 28;
+			ambush |= chance >= 0 && t > chance + 32;
 			if (hit != NEVER || ground != NEVER || (n > 0 && !alive))
 				break;
 		}
@@ -165,7 +184,7 @@ final class Kinematics {
 	 * Ground we cannot climb over or are about to touch, or the edge of the arena. The depth keeper
 	 * normally leaves more room than this; being a metre short of its margin is not a collision.
 	 */
-	private static boolean blocked(Seabed sea, double x, double y, double depth) {
+	static boolean blocked(Seabed sea, double x, double y, double depth) {
 		double top = sea.peak(x, y);
 		return top + Seabed.CLEARANCE > Seabed.CEILING || top + 11 > depth || sea.boundary(x, y) < 130;
 	}
@@ -242,7 +261,7 @@ final class Kinematics {
 		double tv = Math.max(6, ownSpeed), tr = 0;
 		x += vx * 3;
 		y += vy * 3;
-		double v = Math.hypot(vx, vy), h = Math.atan2(vx, vy), r = 0;
+		double v = Geo.dist(vx, vy), h = Math.atan2(vx, vy), r = 0;
 		double dt = 1.0;
 		for (double t = 3; t < ENDURANCE; t += dt) {
 			if (t >= 3 + reaction) {
@@ -268,10 +287,10 @@ final class Kinematics {
 			tv = Math.min(tv, TORPEDO_SPEED);
 			tx += tv * Math.sin(th) * dt;
 			ty += tv * Math.cos(th) * dt;
-			if (Math.hypot(x - tx, y - ty) < 40)
+			if (Geo.dist(x - tx, y - ty) < 40)
 				return Math.max(0.1, (ENDURANCE - t) * CLOSURE);
 		}
-		return -Math.hypot(x - tx, y - ty);
+		return -Geo.dist(x - tx, y - ty);
 	}
 
 	/** Course and speed an interceptor should hold. */
@@ -312,7 +331,7 @@ final class Kinematics {
 	/** Lays an ambush, launched now, for a torpedo at (ex, ey) moving at a constant velocity. */
 	static Meeting meeting(
 		double ox, double oy, double ovx, double ovy, double heading, double ex, double ey, double evx, double evy) {
-		double speed = Math.hypot(ovx, ovy), sub = Math.atan2(ovx, ovy);
+		double speed = Geo.dist(ovx, ovy), sub = Math.atan2(ovx, ovy);
 		double tx = ox + speed * 3 * Math.sin(heading) + 35 * Math.sin(heading);
 		double ty = oy + speed * 3 * Math.cos(heading) + 35 * Math.cos(heading);
 		double th = heading, tv = Math.max(6, speed), tr = 0, dt = 0.5;
@@ -334,6 +353,41 @@ final class Kinematics {
 			tx += tv * Math.sin(th) * dt;
 			ty += tv * Math.cos(th) * dt;
 		}
-		return new Meeting(t, Math.hypot(tx - x, ty - y), Math.hypot(tx - ox - ovx * t, ty - oy - ovy * t));
+		return new Meeting(t, Geo.dist(tx - x, ty - y), Geo.dist(tx - ox - ovx * t, ty - oy - ovy * t));
+	}
+
+	/** Seconds until a torpedo at full speed can meet something at relative position d with velocity w. */
+	static double meetTime(double dx, double dy, double wx, double wy) {
+		double a = TORPEDO_SPEED * TORPEDO_SPEED - wx * wx - wy * wy;
+		double b = dx * wx + dy * wy, root = Math.sqrt(Math.max(0, b * b + a * (dx * dx + dy * dy)));
+		// Two forms of the same root; each loses its digits on the other side of zero.
+		return Math.min(120, b < 0 ? (dx * dx + dy * dy) / (root - b) : (b + root) / Math.max(a, 0.5));
+	}
+
+	/** How it would go if an interceptor launched now flew straight at an oncoming torpedo. */
+	static Meeting encounter(
+		double ox, double oy, double ovx, double ovy, double heading, double ex, double ey, double evx, double evy) {
+		double speed = Geo.dist(ovx, ovy);
+		double tx = ox + (speed * 3 + 35) * Math.sin(heading), ty = oy + (speed * 3 + 35) * Math.cos(heading);
+		double th = heading, tv = Math.max(6, speed), tr = 0, dt = 0.5, best = 1e9, t = 3;
+		for (; t < 60; t += dt) {
+			double dx = ex + evx * t - tx, dy = ey + evy * t - ty;
+			double wx = evx - tv * Math.sin(th), wy = evy - tv * Math.cos(th);
+			double left = -(dx * wx + dy * wy) / (wx * wx + wy * wy + 1e-9);
+			if (left < dt && Geo.dist(dx, dy) < 200) {
+				best = Geo.dist(dx + wx * left, dy + wy * left);
+				break;
+			}
+			double wait = meetTime(dx, dy, evx, evy);
+			double goal = Math.atan2(dx + evx * wait, dy + evy * wait);
+			double top = TORPEDO_TURN * Geo.sq(Math.min(1, tv / 12));
+			double want = TorpedoPilot.turnProfile(Geo.turn(th, goal), top, 0.75 * top / TORPEDO_LAG, 2);
+			tr += (Geo.clamp(tr + TORPEDO_LAG * (want - tr), -top, top) - tr) * dt / TORPEDO_LAG;
+			th += tr * dt;
+			tv = Math.min(TORPEDO_SPEED, tv + (3.97 - 0.0075 * tv * tv) * dt);
+			tx += tv * Math.sin(th) * dt;
+			ty += tv * Math.cos(th) * dt;
+		}
+		return new Meeting(t, best, Geo.dist(tx - ox - ovx * t, ty - oy - ovy * t));
 	}
 }

@@ -32,7 +32,7 @@ public final class TorpedoGround {
 				var t = target;
 				double b = Geo.bearing(p.x(), p.y(), t.x(), t.y());
 				out.launchTorpedo(new TorpedoLaunchCommand(b, 0, 5,
-						new Mission(Mission.Kind.HUNT, in.tick(), t.x(), t.y(), t.z(), 0, 0, 0, 60, p.x(), p.y(), p.z(), 0, 0).encode()));
+						new Mission(Mission.Kind.HUNT, in.tick(), t.x(), t.y(), t.z(), 0, 0, 0, 60, p.x(), p.y(), p.z(), 0, 0, p.z()).encode()));
 			}
 		}
 
