@@ -20,14 +20,24 @@ final class Kinematics {
 	private Kinematics() {
 	}
 
-	/** Result of one evasion rollout. */
+	/**
+	 * Result of one evasion rollout.
+	 *
+	 * @param border
+	 *            whether {@code groundTime} is about leaving the arena rather than about the seabed
+	 */
 	record Escape(
-		double hitTime, double closest, double groundTime, double endX, double endY, boolean ambush) {
+		double hitTime, double closest, double groundTime, boolean border, double endX, double endY, boolean ambush) {
 		/** Seconds until something bad happens, NEVER if nothing does. */
 		double survival() {
 			return Math.min(hitTime, groundTime);
 		}
 	}
+
+	/** Distance to keep from the edge of the arena. */
+	private static final double BORDER = 130;
+	/** Anything higher than this we cannot pass over even at our shallowest. */
+	private static final double PASSABLE = -32;
 
 	/** Pursuer distances at which laying an interceptor in its path works out. */
 	private static final double AMBUSH_NEAR = 340, AMBUSH_FAR = 620;
@@ -99,6 +109,7 @@ final class Kinematics {
 		int n = threats.size();
 		// Position, direction of travel and fuel of every pursuer.
 		double[] tx = new double[n], ty = new double[n], ux = new double[n], uy = new double[n], fuel = new double[n];
+		double[] pace = new double[n];
 		for (int i = 0; i < n; i++) {
 			var t = threats.get(i);
 			tx[i] = t.plane.x;
@@ -107,10 +118,15 @@ final class Kinematics {
 			ux[i] = w < 0.1 ? 0 : t.plane.vx / w;
 			uy[i] = w < 0.1 ? 1 : t.plane.vy / w;
 			fuel[i] = t.fuelLeft(tick) + 4;
+			pace[i] = t.pace();
 		}
 		double hit = NEVER, closest = NEVER, ground = NEVER, ended = 0;
 		double straight = Math.abs(r) < 0.012 ? 8 : 0, chance = -1;
 		boolean ambush = false;
+		// Already somewhere tighter than we like: what counts then is getting out of there.
+		boolean tight = shoal(sea, x, y, z), border = false;
+		double margin = sea.boundary(x, y);
+		margin = margin < BORDER ? Geo.clamp(margin - 30, 15, 60) : BORDER;
 		// One-second steps throughout.
 		for (double t = 1; t <= horizon; t++) {
 			ended = t;
@@ -126,8 +142,17 @@ final class Kinematics {
 			x += sx;
 			y += sy;
 			double rise = Math.min(z + Math.max(0, t - 8) * Math.max(0.8, 0.18 * v), Seabed.CEILING);
-			if (blocked(sea, x, y, rise))
+			if (!shoal(sea, x, y, rise))
+				tight = false;
+			else if (!tight || t > 45 || sea.peak(x, y) > PASSABLE)
 				ground = t;
+			double edge = sea.boundary(x, y);
+			if (edge > BORDER) {
+				margin = BORDER;
+			} else if (edge < margin) {
+				ground = t;
+				border = true;
+			}
 			boolean alive = false;
 			double nearest = NEVER;
 			for (int i = 0; i < n; i++) {
@@ -136,7 +161,7 @@ final class Kinematics {
 				alive = true;
 				fuel[i]--;
 				double dx = x - tx[i], dy = y - ty[i];
-				double lead = leadTime(dx, dy, sx, sy);
+				double lead = leadTime(dx, dy, sx, sy, pace[i]);
 				double gx = dx + sx * lead, gy = dy + sy * lead, g = Geo.dist(gx, gy) + 1e-9;
 				gx /= g;
 				gy /= g;
@@ -150,7 +175,7 @@ final class Kinematics {
 					ux[i] = a * STEP_COS + uy[i] * s;
 					uy[i] = uy[i] * STEP_COS - a * s;
 				}
-				double wx = TORPEDO_SPEED * ux[i], wy = TORPEDO_SPEED * uy[i];
+				double wx = pace[i] * ux[i], wy = pace[i] * uy[i];
 				tx[i] += wx;
 				ty[i] += wy;
 				// Closest approach within the step, both sides moving in straight lines.
@@ -171,13 +196,16 @@ final class Kinematics {
 			else if (chance < 0 && straight >= 10 && nearest > AMBUSH_NEAR && nearest < AMBUSH_FAR)
 				chance = t;
 			ambush |= chance >= 0 && t > chance + 32;
-			if (hit != NEVER || ground != NEVER || (n > 0 && !alive))
+			// The last pursuer running dry is not the end: we still have to go somewhere.
+			if (hit != NEVER || ground != NEVER || (n > 0 && !alive && t >= 60))
 				break;
 		}
 		// Surviving the torpedoes is no use if we end up in front of a wall.
-		if (n > 0 && hit == NEVER && ground == NEVER && !wayOut(x, y, h, r, v, hp, sea))
+		if (n > 0 && hit == NEVER && ground == NEVER && !wayOut(x, y, h, r, v, hp, sea)) {
 			ground = ended;
-		return new Escape(hit, closest, ground, x, y, ambush);
+			border = sea.boundary(x, y) < 500;
+		}
+		return new Escape(hit, closest, ground, border, x, y, ambush);
 	}
 
 	/**
@@ -185,8 +213,35 @@ final class Kinematics {
 	 * normally leaves more room than this; being a metre short of its margin is not a collision.
 	 */
 	static boolean blocked(Seabed sea, double x, double y, double depth) {
+		return shoal(sea, x, y, depth) || sea.boundary(x, y) < BORDER;
+	}
+
+	private static boolean shoal(Seabed sea, double x, double y, double depth) {
 		double top = sea.peak(x, y);
-		return top + Seabed.CLEARANCE > Seabed.CEILING || top + 11 > depth || sea.boundary(x, y) < 130;
+		return top + Seabed.CLEARANCE > Seabed.CEILING || top + 11 > depth;
+	}
+
+	/** Is there room to back up for the next minute while the bow swings to a new heading? */
+	static boolean canBack(SubmarineState self, double toward, Seabed sea) {
+		Vec3 p = self.pose().position();
+		double x = p.x(), y = p.y(), h = self.pose().heading(), v = self.surgeSpeed();
+		boolean tight = shoal(sea, x, y, p.z());
+		for (int t = 0; t < 60; t++) {
+			double edge = sea.boundary(x, y);
+			v = Math.max(-2.5, v - 0.15);
+			double turn = v < 0 ? Helm.maxTurnRate(v, self.hp()) : 0;
+			h += Geo.clamp(Geo.turn(h, toward), -turn, turn);
+			x += v * Math.sin(h);
+			y += v * Math.cos(h);
+			// Near the border any way back inside is a good one.
+			if (v < 0 && sea.boundary(x, y) < Math.min(130, edge))
+				return false;
+			if (!shoal(sea, x, y, p.z()))
+				tight = false;
+			else if (!tight || t > 45 || sea.peak(x, y) + 8 > Math.max(p.z(), Seabed.CEILING))
+				return false;
+		}
+		return true;
 	}
 
 	/** Can we run straight for that long and still turn away from whatever is ahead afterwards? */
@@ -211,6 +266,12 @@ final class Kinematics {
 			boolean open = true;
 			for (int t = 0; t < 60 && open; t++) {
 				double max = Helm.maxTurnRate(Math.max(v, 1), hp);
+				if (t < 4) {
+					// Decisions take a moment.
+					x += v * Math.sin(h);
+					y += v * Math.cos(h);
+					continue;
+				}
 				// Half a circle can be turned either way.
 				double error = k == 10 ? -Math.PI + Math.abs(Geo.turn(h0, h)) : Geo.turn(h, goal);
 				double want = TorpedoPilot.turnProfile(error, max, 0.8 * max / SUB_LAG, 5);
@@ -229,7 +290,11 @@ final class Kinematics {
 
 	/** Time for a torpedo to meet a target at relative position d that moves with velocity s. */
 	static double leadTime(double dx, double dy, double sx, double sy) {
-		double a = TORPEDO_SPEED * TORPEDO_SPEED - sx * sx - sy * sy;
+		return leadTime(dx, dy, sx, sy, TORPEDO_SPEED);
+	}
+
+	private static double leadTime(double dx, double dy, double sx, double sy, double speed) {
+		double a = Math.max(20, speed * speed - sx * sx - sy * sy);
 		double b = dx * sx + dy * sy;
 		return Math.min(240, (b + Math.sqrt(b * b + a * (dx * dx + dy * dy))) / a);
 	}

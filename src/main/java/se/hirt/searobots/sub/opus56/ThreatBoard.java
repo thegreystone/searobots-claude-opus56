@@ -217,6 +217,15 @@ final class ThreatBoard {
 			return time > 45 && way / time < 20.5 ? way / time : CRUISE;
 		}
 
+		/** Speed to expect of it in a chase. One of our interceptors may have bent its fins or screw. */
+		double pace() {
+			if (screenedUntil < 0 || lastPing < screenedUntil + 500)
+				return Kinematics.TORPEDO_SPEED;
+			// Some also slow down to turn; only believe what has lasted.
+			double v = Math.max(recentSpeed(3), recentSpeed(5));
+			return v < 19.5 ? Math.max(12, v + 0.8) : Kinematics.TORPEDO_SPEED;
+		}
+
 		private PlanarFilter fit(long since, long now, Vec3 me, double vx, double vy, double course) {
 			PlanarFilter fit = null;
 			long last = 0;
@@ -283,6 +292,8 @@ final class ThreatBoard {
 	private final List<Track> ghosts = new ArrayList<>();
 	private long pingTick = -1;
 	private int enemyLaunches;
+	/** Our own position. */
+	private Vec3 here;
 
 	/** Tell the board that we ordered a launch this tick. */
 	void ownLaunch(long tick, Vec3 me, double heading, double ownSpeed, Track prey) {
@@ -316,7 +327,8 @@ final class ThreatBoard {
 	List<Track> enemy() {
 		var out = new ArrayList<Track>();
 		for (Track t : tracks) {
-			if (!t.own && !t.dead())
+			// Hardly confirmed yet practically inside our hull: there is no dodging that, nor is it likely real.
+			if (!t.own && !t.dead() && (t.pings > 2 || here == null || t.distance(here) > 60))
 				out.add(t);
 		}
 		return out;
@@ -337,6 +349,7 @@ final class ThreatBoard {
 		double dt = in.deltaTimeSeconds();
 		var self = in.self();
 		Vec3 me = self.pose().position();
+		here = me;
 		for (Track t : tracks) {
 			t.matched = false;
 			if (t.own)
@@ -361,6 +374,14 @@ final class ThreatBoard {
 		tracks.removeIf(t -> {
 			if (t.fuelLeft(tick) < -15)
 				return true;
+			// Next to us nothing can hide from a ping. Most likely it was one of our own interceptors.
+			if (!t.own && t.missed > (t.pings < 3 ? 0 : 1) && t.distance(me) < 150) {
+				if (t.pings < 2)
+					enemyLaunches--;
+				else
+					ghosts.add(t);
+				return true;
+			}
 			// Silence far away proves nothing: a ridge may be hiding it.
 			boolean lost = !t.own && tick - t.lastHeard > 1000 && t.missed > 5 && t.distance(me) < 700;
 			if (lost)
@@ -410,7 +431,8 @@ final class ThreatBoard {
 
 	/** How far one of our own may be from where we think it is. */
 	private static double slack(Track t, long tick) {
-		return 70 + 7 * Math.min(60, (tick - t.lastHeard) / 50.0);
+		// Interceptors drop back at a pace that depends on what they are waiting for.
+		return (t.prey != null ? 150 : 70) + 7 * Math.min(60, (tick - t.lastHeard) / 50.0);
 	}
 
 	/** Without fresh echoes, assume an enemy torpedo runs straight at us at full speed. */

@@ -202,6 +202,10 @@ public final class Dodge {
 
 	/** Defender's heading; the gunner is due south. With -Daspect=N it faces the gunner give or take N degrees. */
 	private static double aspect(Random rng) {
+		// -Dfixed=N: the gunner is N degrees off the bow, on either side, give or take 8.
+		Integer fixed = Integer.getInteger("fixed");
+		if (fixed != null)
+			return Math.PI + (rng.nextBoolean() ? 1 : -1) * Math.toRadians(fixed + 16 * rng.nextDouble() - 8);
 		int around = Integer.getInteger("aspect", 180);
 		return Math.PI + Math.toRadians(around) * (2 * rng.nextDouble() - 1);
 	}

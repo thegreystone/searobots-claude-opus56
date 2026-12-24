@@ -58,3 +58,15 @@ NavCheck, Chart. codex is easy, claude is slow (CPU), gemini is the hard one.
 - Slow interceptors sag ~8 m below the ordered depth; aim 7 m higher (v23). Duel bench alive % 1200/1500/1800 m:
   opus 96/100/100, fast 65/18/31 (v21: 81/100/100 and 34/3/15).
 - v22 seed 5, league CPU limits: gemini 42-4-2, codex 27-1-4, claude 31-0-1.
+- v22 looked fine (100-5-7 of 112) but sat still 20% of the time: in shallow water its own position counted as "blocked", so
+  every course and the way back did too. Always check `share.py` (time per status), not only the score.
+- v24-v25: slow turn first, else three-point turn (rudder works astern, 1.2 deg/s at 2.5 m/s), ends when a course is clear.
+  Crippled pursuers are simulated at their measured speed (`pace`). v25 seed 5: 104-1-7.
+- "EVADE 1" = every course looks equally hopeless = sub runs straight on, out of the arena. Three causes, all fixed:
+  rollouts ended with the pursuer's fuel (now at least 60 s), shoals we could climb over counted as contact, and above all
+  PHANTOM torpedoes: echoes/noise of our own idling interceptors booked as hostile and "chasing" us from 0-50 m away.
+  Now unconfirmed tracks next to us are dropped (and un-counted, they also made us believe the enemy was out of ammo).
+- Leaving the arena is scored far below a torpedo hit (hit first, 28 hp left, still a win if the enemy is dead).
+- v28 seeds 5+6, league CPU limits: gemini 41-2-5 / 42-1-3 (2 running), codex 31-0-1 / 30-0-2, claude 32-0-0 / 32-0-0. No forfeits.
+- Duel bench by angle (`angles.sh`, opus pair): 93-100% alive everywhere except 1200 m at 60 deg off the bow (0%):
+  too close to run, too oblique to meet head-on.

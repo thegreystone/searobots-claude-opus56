@@ -372,15 +372,49 @@ public final class OpusSubmarine implements SubmarineController {
 			follow(self, retreat, wantSpeed);
 			return;
 		}
+		Heading best = clearest(self, want, wantSpeed, incoming, tick);
+		boolean backing = tick < asternUntil;
+		if (best.ground < 60 && wantSpeed > Kinematics.TIGHT_TURN) {
+			Heading slow = clearest(self, want, Kinematics.TIGHT_TURN, incoming, tick);
+			if (slow.ground > best.ground)
+				best = slow;
+		}
+		// Dead end: back out, swinging the bow towards where we want to go, until there is room to turn.
+		if (backing ? best.ground < 90 : best.ground < 35) {
+			double here = self.pose().heading();
+			boolean swing = Kinematics.canBack(self, want, sea);
+			if (swing || Kinematics.canBack(self, here, sea)) {
+				if (!backing)
+					asternUntil = tick + 7500;
+				heading = swing ? want : here;
+				speed = ASTERN;
+				depth = self.pose().position().z();
+				status = "ASTERN";
+				return;
+			}
+		}
+		asternUntil = 0;
+		heading = best.heading;
+		// Boxed in: slow down to buy time for the turn.
+		speed = best.ground < 12 ? 0 : best.ground < 80 ? Math.min(wantSpeed, 5.5) : wantSpeed;
+	}
+
+	/** A course and how many seconds it stays clear of ground and border. */
+	private record Heading(double heading, double ground) {
+	}
+
+	/** The course closest to the wanted one that stays clear for a minute and a half, or else the longest. */
+	private Heading clearest(
+		SubmarineState self, double want, double speed, List<ThreatBoard.Track> incoming, long tick) {
 		int steps = 36;
 		double bestScore = Double.NEGATIVE_INFINITY, bestHeading = want, bestGround = 0;
 		for (int k = 0; k < steps; k++) {
 			double offset = (k % 2 == 0 ? 1 : -1) * ((k + 1) / 2) * Geo.TWO_PI / steps;
 			double h = Geo.wrap(want + offset);
-			var e = Kinematics.rollout(self, Kinematics.steady(h), wantSpeed, wantSpeed, sea, incoming, tick, 90);
+			var e = Kinematics.rollout(self, Kinematics.steady(h), speed, speed, sea, incoming, tick, 90);
 			double score = -10 * Math.abs(offset) - 6 * Math.abs(Geo.turn(heading, h));
 			if (e.groundTime() < 90)
-				score -= 30 + 0.12 * Geo.sq(90 - e.groundTime());
+				score -= (e.border() ? 130 : 30) + 0.12 * Geo.sq(90 - e.groundTime());
 			if (score > bestScore) {
 				bestScore = score;
 				bestHeading = h;
@@ -389,21 +423,7 @@ public final class OpusSubmarine implements SubmarineController {
 			if (k == 0 && e.groundTime() >= 90)
 				break;
 		}
-		if (bestGround < 40 && tick >= asternUntil)
-			asternUntil = tick + 2000;
-		if (tick < asternUntil) {
-			// Dead end: back out the way we came until there is room to turn.
-			Vec3 me = self.pose().position();
-			double h = self.pose().heading();
-			heading = h;
-			speed = Kinematics.blocked(sea, me.x() - 120 * Math.sin(h), me.y() - 120 * Math.cos(h), me.z()) ? 0 : ASTERN;
-			depth = me.z();
-			status = "ASTERN";
-			return;
-		}
-		heading = bestHeading;
-		// Boxed in: slow down to buy time for the turn.
-		speed = bestGround < 80 ? Math.min(wantSpeed, 5.5) : wantSpeed;
+		return new Heading(bestHeading, bestGround);
 	}
 
 	/**
@@ -579,6 +599,9 @@ public final class OpusSubmarine implements SubmarineController {
 		}
 		// One hit leaves us crippled; the rocks or the border finish us.
 		double wall = e.groundTime();
+		// Leaving the arena loses even a won match, a torpedo hit only may.
+		if (e.border())
+			return wall - 400;
 		if (wall < Kinematics.NEVER)
 			return wall - 12 - 60 * Geo.clamp((60 - wall) / 30, 0, 1);
 		return e.hitTime() + (defended ? 150 : 0);
