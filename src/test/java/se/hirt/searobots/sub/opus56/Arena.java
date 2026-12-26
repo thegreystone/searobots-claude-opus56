@@ -22,6 +22,8 @@ public final class Arena {
 		long born;
 		double range, aspect, offBow, closest = 1e9, ownSpeed, tgtSpeed, damage, fuel, lastX, lastY, lastZ;
 		String fate = "?";
+		/** Seconds the ground hid the target from it: in total, and the longest spell. */
+		int blind, spell, longest;
 		long died;
 	}
 
@@ -32,6 +34,8 @@ public final class Arena {
 	static Supplier<SubmarineController> factory(String spec) {
 		String cls = spec.contains(":") ? spec.substring(0, spec.indexOf(':')) : spec;
 		String arg = spec.contains(":") ? spec.substring(spec.indexOf(':') + 1) : null;
+		if (cls.equals("pool"))
+			return pool(arg);
 		if (cls.equals("self"))
 			cls = "se.hirt.searobots.sub.opus56.OpusSubmarine";
 		if (!cls.contains(".") && Set.of("claude", "codex", "gemini", "default").contains(cls)) {
@@ -54,6 +58,28 @@ public final class Arena {
 				throw new IllegalStateException(e);
 			}
 		};
+	}
+
+	/** An opponent from the league's sparring pool, loaded from its published jar; -Dpool points at the pool folder. */
+	private static Supplier<SubmarineController> pool(String slug) {
+		try {
+			Path dir = Path.of(System.getProperty("pool"));
+			String all = Files.readString(dir.resolve("pool.json"));
+			String entry = all.substring(all.indexOf("\"slug\" : \"" + slug + "\""));
+			String cls = entry.replaceFirst("(?s).*?\"controllerClass\" : \"([^\"]+)\".*", "$1");
+			String jar = entry.replaceFirst("(?s).*?\"jarFile\" : \"([^\"]+)\".*", "$1");
+			var loader = new java.net.URLClassLoader(new java.net.URL[] {dir.resolve(jar).toUri().toURL()}, Arena.class.getClassLoader());
+			var c = Class.forName(cls, true, loader).getDeclaredConstructor();
+			return () -> {
+				try {
+					return (SubmarineController) c.newInstance();
+				} catch (ReflectiveOperationException e) {
+					throw new IllegalStateException(e);
+				}
+			};
+		} catch (Exception e) {
+			throw new IllegalStateException(e);
+		}
 	}
 
 	static Result play(Supplier<SubmarineController> fa, Supplier<SubmarineController> fb, int game, long seed,
@@ -110,6 +136,16 @@ public final class Arena {
 							double d = foe.hp() > 0 || rec.damage > 0 ? HullGeometry.bowDistanceToHull(t, foe) : 1e9;
 							rec.closest = Math.min(rec.closest, d);
 							rec.fuel = t.fuelRemaining();
+							if (tick % 50 == 0 && t.alive() && foe.hp() > 0) {
+								var q = foe.pose().position();
+								double len = tp.distanceTo(q);
+								boolean hidden = false;
+								for (double s = 40; s < len - 40 && !hidden; s += 25)
+									hidden = world.terrain().elevationAt(tp.x() + (q.x() - tp.x()) * s / len, tp.y() + (q.y() - tp.y()) * s / len) > tp.z() + (q.z() - tp.z()) * s / len;
+								rec.blind += hidden ? 1 : 0;
+								rec.spell = hidden ? rec.spell + 1 : 0;
+								rec.longest = Math.max(rec.longest, rec.spell);
+							}
 							rec.lastX = tp.x();
 							rec.lastY = tp.y();
 							rec.lastZ = tp.z();
@@ -229,7 +265,7 @@ public final class Arena {
 			var rng = new Random(master);
 			var fs = new ArrayList<Future<Result>>();
 			for (int g = 1; g <= games; g++) {
-				long seed = rng.nextLong();
+				long seed = opt.containsKey("world") ? Long.parseUnsignedLong(opt.get("world"), 16) : rng.nextLong();
 				if (only > 0 && g != only)
 					continue;
 				int gg = g;
@@ -272,8 +308,8 @@ public final class Arena {
 			}
 			int n = e.getValue().size();
 			real.printf(Locale.ROOT,
-					"%-10s W%d L%d D%d (%.0f%%) avg %.0fs | A shots/g %.1f hit %d%% cripple %d%% | B shots/g %.1f hit %d%% cripple %d%% | cpuMax %dms%n",
-					e.getKey(), w, l, d, 100.0 * w / n, secs / n, (double) shots[0] / n, pct(hits[0], shots[0]),
+					"%-22s W%d L%d D%d (%.1f) avg %.0fs | A shots/g %.1f hit %d%% cripple %d%% | B shots/g %.1f hit %d%% cripple %d%% | cpuMax %dms%n",
+					e.getKey(), w, l, d, 100.0 * (w + 0.5 * d) / n, secs / n, (double) shots[0] / n, pct(hits[0], shots[0]),
 					pct(cripple[0], shots[0]), (double) shots[1] / n, pct(hits[1], shots[1]), pct(cripple[1], shots[1]), cpu);
 			if (!quiet)
 				real.print(bad);
@@ -292,9 +328,9 @@ public final class Arena {
 		var sb = new StringBuilder(r.log);
 		for (var t : r.torps)
 			sb.append(String.format(Locale.ROOT,
-					"TORP %s #%d t=%.0f range=%.0f aspect=%.0f offbow=%.0f vOwn=%.1f vTgt=%.1f closest=%.1f dmg=%.0f fuel=%.0f %s%n",
+					"TORP %s #%d t=%.0f range=%.0f aspect=%.0f offbow=%.0f vOwn=%.1f vTgt=%.1f closest=%.1f dmg=%.0f fuel=%.0f %s blind=%d longest=%d%n",
 					t.owner == 0 ? "A" : "B", t.id, t.born / 50.0, t.range, t.aspect, t.offBow, t.ownSpeed, t.tgtSpeed,
-					t.closest, t.damage, t.fuel, t.fate));
+					t.closest, t.damage, t.fuel, t.fate, t.blind, t.longest));
 		sb.append(String.format(Locale.ROOT, "RESULT %s %s %.0fs hp %d/%d cpu %dms%n", r.outcome, r.reason, r.secs, r.hpA, r.hpB, r.cpuA));
 		Files.writeString(Path.of(dir, String.format("%s-g%02d-%s.log", opponent.replace(':', '_'), r.game, r.outcome)), sb.toString());
 	}

@@ -16,7 +16,7 @@ final class Look {
 				s.append(String.format("%5.0f", w.terrain().elevationAt(x + c * step, y + r * step)));
 			System.out.println(s);
 		}
-		var way = new Seabed(w.terrain(), w.config().battleArea()).wade(x, y);
+		var way = new Seabed(w.terrain(), w.config().battleArea()).wade(x, y, 0);
 		System.out.println(way == null ? "walled in" : "way out: " + way.length + " points to " + java.util.Arrays.toString(way[way.length - 1]));
 	}
 }

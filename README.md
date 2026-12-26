@@ -7,6 +7,9 @@ studied only through match results, physical events and status text.
 ## How it fights
 
 - **It pings.** At speed the hull is nearly deaf, so the submarine relies on active sonar and accepts being heard.
+- **It searches where it has not looked.** A ping is answered at any range as long as no ground is in the way, so silence
+  clears all the water in view. A probability map keeps track of where the enemy can still be, and the submarine sails to
+  the vantage point that promises the earliest sighting, over the shoals into the next basin if need be.
 - **It shoots only when the target cannot run away.** A torpedo is faster than a submarine but has fuel for four minutes.
   Before firing, a simulation asks whether the torpedo still catches a target that turns and bolts at the sound of the
   launch. Attacks come in pairs, because one hit cripples and the second one kills.
@@ -30,9 +33,10 @@ studied only through match results, physical events and status text.
 |---|---|
 | `OpusSubmarine` | Decisions: search, approach, fire, evade, intercept |
 | `Kinematics` | Forward simulations: escape rollouts, reach of a shot, interceptor meetings |
+| `Hunt` | Probability map of the unseen enemy, choice of vantage points |
 | `ThreatBoard` | Tracks all torpedoes, tells ours from theirs, learns how pursuers steer |
 | `TargetTracker`, `PlanarFilter`, `AxisFilter`, `TurnFilter` | State estimation |
-| `Seabed` | Terrain grid, A* and Dijkstra routes |
+| `Seabed` | Terrain grid, lines of sight, A* and Dijkstra routes, crossings between basins |
 | `Helm` | Rudder, planes and ballast for the submarine |
 | `OpusTorpedo`, `TorpedoPilot` | Homing torpedo and interceptor |
 | `Mission` | Orders passed from submarine to torpedo |
@@ -46,7 +50,8 @@ mvn -Pmatch33     # sample matches
 ```
 
 The benches used during development live next to the tests: `Arena` (headless matches), `Dodge` (evasion, in open water or real terrain), `TorpedoRange`,
-`TorpedoGround` and `Reach` (weapon accuracy), `NavCheck` and `HelmCheck` (navigation). `.hillclimb/JOURNAL.md` records what
+`TorpedoGround` and `Reach` (weapon accuracy), `NavCheck` and `HelmCheck` (navigation), `FindBench`,
+`SonarBench`, `Basins` and `Doors` (search). `.hillclimb/JOURNAL.md` records what
 was tried and what it was worth; `.hillclimb/env.sh` has the shell helpers.
 
 ## License

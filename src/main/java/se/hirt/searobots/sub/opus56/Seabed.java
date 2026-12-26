@@ -22,6 +22,8 @@ final class Seabed {
 	final TerrainMap terrain;
 	final BattleArea area;
 	private final float[] peaks;
+	/** Highest ground in each block, without its neighbours. */
+	private final float[] tops;
 	private final int cols, rows;
 	private final double cell, x0, y0;
 
@@ -41,6 +43,7 @@ final class Seabed {
 				raw[i] = Math.max(raw[i], (float) terrain.elevationAtGrid(c, r));
 			}
 		}
+		tops = raw;
 		peaks = new float[cols * rows];
 		for (int r = 0; r < rows; r++) {
 			for (int c = 0; c < cols; c++) {
@@ -64,6 +67,18 @@ final class Seabed {
 		if (c < 0 || r < 0 || c >= cols || r >= rows)
 			return -1000;
 		return peaks[r * cols + c];
+	}
+
+	/** Is the line between two places clear of the ground? Sonar sees along it, however far, but not through a ridge. */
+	boolean sees(double ax, double ay, double az, double bx, double by, double bz) {
+		double len = Geo.dist(bx - ax, by - ay);
+		int n = (int) (len / 45);
+		for (int i = 1; i < n; i++) {
+			double f = (double) i / n;
+			if (terrain.elevationAt(ax + (bx - ax) * f, ay + (by - ay) * f) > az + (bz - az) * f)
+				return false;
+		}
+		return true;
 	}
 
 	double boundary(double x, double y) {
@@ -111,8 +126,9 @@ final class Seabed {
 				}
 				double border = boundary(x, y);
 				float cost = 1 + 2.5f * (float) Geo.clamp((top + 170) / 100, 0, 1);
+				// Out of bounds in practice, but a route has to start and end somewhere.
 				if (top > SHOAL || border < 250)
-					cost = 60;
+					cost = top <= WALL && border >= 250 ? 12 : 2000;
 				chartCost[r * chartCols + c] = cost;
 				chartTop[r * chartCols + c] = border < 250 ? 0 : (float) top;
 			}
@@ -220,6 +236,91 @@ final class Seabed {
 		return best != null ? best : new double[] {gx, gy};
 	}
 
+	// ── Other waters ─────────────────────────────────────────────────
+
+	/** Highest ground worth creeping over at the surface. */
+	private static final double SADDLE = -12;
+
+	/** Shortest ways from one place over the fine grid, shallow saddles and narrow channels included. */
+	private final class Crossings {
+		private final float[] dist = new float[cols * rows];
+		private final int[] from = new int[cols * rows];
+		private final double x, y;
+
+		Crossings(double x, double y) {
+			this.x = x;
+			this.y = y;
+			Arrays.fill(dist, Float.MAX_VALUE);
+			heapSize = 0;
+			int start = index(x, y);
+			dist[start] = 0;
+			from[start] = -1;
+			push(0, start);
+			while (heapSize > 0) {
+				long top = pop();
+				int i = (int) top;
+				float key = Float.intBitsToFloat((int) (top >>> 32));
+				if (key > dist[i])
+					continue;
+				int c = i % cols, r = i / cols;
+				for (int dr = -1; dr <= 1; dr++) {
+					for (int dc = -1; dc <= 1; dc++) {
+						int cc = c + dc, rr = r + dr, j = rr * cols + cc;
+						if ((dr | dc) == 0 || cc < 0 || rr < 0 || cc >= cols || rr >= rows)
+							continue;
+						if (tops[j] > SADDLE || boundary(centreX(j), centreY(j)) < 200)
+							continue;
+						// We creep where it is shallow, and the shallower the riskier.
+						float d = key + (dr != 0 && dc != 0 ? 1.4142f : 1f) * (float) cell
+								* (peaks[j] > -60 ? 4 + 0.1f * Math.min(60, peaks[j] + 60) : 1f);
+						if (d < dist[j]) {
+							dist[j] = d;
+							from[j] = i;
+							push(d, j);
+						}
+					}
+				}
+			}
+		}
+	}
+
+	private Crossings crossings;
+
+	private int index(double x, double y) {
+		int c = (int) Geo.clamp((x - x0) / cell, 0, cols - 1), r = (int) Geo.clamp((y - y0) / cell, 0, rows - 1);
+		return r * cols + c;
+	}
+
+	private double centreX(int i) {
+		return x0 + (i % cols + 0.5) * cell;
+	}
+
+	private double centreY(int i) {
+		return y0 + (i / cols + 0.5) * cell;
+	}
+
+	private Crossings crossings(double x, double y) {
+		if (crossings == null || Math.hypot(crossings.x - x, crossings.y - y) > 1500)
+			crossings = new Crossings(x, y);
+		return crossings;
+	}
+
+	/** Length of the way from about here into another water, or a huge number when there is none. */
+	double crossing(double x, double y, double gx, double gy) {
+		return crossings(x, y).dist[index(gx, gy)];
+	}
+
+	/** The last place in our own water on the way into another one; null when there is no way. */
+	double[] door(double x, double y, double gx, double gy) {
+		var ways = crossings(x, y);
+		int i = index(gx, gy), home = water(x, y);
+		if (ways.dist[i] == Float.MAX_VALUE)
+			return null;
+		while (i >= 0 && (water(centreX(i), centreY(i)) != home || peaks[i] > SHOAL))
+			i = ways.from[i];
+		return i < 0 ? null : new double[] {centreX(i), centreY(i)};
+	}
+
 	// ── Reachable water ──────────────────────────────────────────────
 
 	/** Ground above this cannot be crossed even in an emergency. */
@@ -237,6 +338,11 @@ final class Seabed {
 			oy = y;
 			origin = chartIndex(x, y);
 			Arrays.fill(dist, Float.MAX_VALUE);
+		}
+
+		/** Length of the way there, or a huge number when there is none. */
+		double distance(double x, double y) {
+			return dist[chartIndex(x, y)];
 		}
 
 		/** Well separated destinations, farthest first. */
@@ -319,18 +425,24 @@ final class Seabed {
 
 	// ── Wading ───────────────────────────────────────────────────────
 
-	private static final int WADE_SPAN = 141;
+	private static final int WADE_SPAN = 141, CROSS_SPAN = 281;
 	private static final double WADE_STEP = 20;
 	/** Highest ground the hull slides over at the surface. */
 	private static final double AWASH = -10;
 
-	private boolean[] wide;
+	/** Which of the large connected waters every chart cell belongs to; zero for the rest. */
+	private int[] waters;
 
 	/** Is this deep enough for ordinary running, and part of a large stretch of such water? */
 	boolean open(double x, double y) {
-		if (wide == null) {
-			int n = chartTop.length;
-			wide = new boolean[n];
+		return peak(x, y) < SHOAL && water(x, y) > 0;
+	}
+
+	/** Number of the large stretch of open water this belongs to, zero if none. */
+	int water(double x, double y) {
+		if (waters == null) {
+			int n = chartTop.length, label = 0;
+			waters = new int[n];
 			boolean[] seen = new boolean[n];
 			int[] queue = new int[n];
 			for (int first = 0; first < n; first++) {
@@ -348,11 +460,14 @@ final class Seabed {
 						}
 					}
 				}
-				for (int k = 0; k < tail && tail > n / 20; k++)
-					wide[queue[k]] = true;
+				if (tail <= n / 100)
+					continue;
+				label++;
+				for (int k = 0; k < tail; k++)
+					waters[queue[k]] = label;
 			}
 		}
-		return peak(x, y) < SHOAL && wide[chartIndex(x, y)];
+		return waters[chartIndex(x, y)];
 	}
 
 	/** Does the hull, lying at the surface, clear the ground? */
@@ -378,9 +493,12 @@ final class Seabed {
 	 * Way out of a hollow among the shoals where the ordinary margins leave no course at all: over
 	 * the lowest saddle to the nearest open water, looked up on the real ground instead of the
 	 * neighbourhood peaks. Points are 20 m apart; null when we are walled in.
+	 *
+	 * @param leaving
+	 *            the water we want to get out of, zero if any will do
 	 */
-	double[][] wade(double x, double y) {
-		int n = WADE_SPAN, mid = n / 2;
+	double[][] wade(double x, double y, int leaving) {
+		int n = leaving == 0 ? WADE_SPAN : CROSS_SPAN, mid = n / 2;
 		float[] dist = new float[n * n];
 		int[] from = new int[n * n];
 		Arrays.fill(dist, Float.MAX_VALUE);
@@ -397,7 +515,7 @@ final class Seabed {
 				continue;
 			int c = i % n, r = i / n;
 			double px = x + (c - mid) * WADE_STEP, py = y + (r - mid) * WADE_STEP;
-			if (open(px, py) && boundary(px, py) > 200) {
+			if (open(px, py) && boundary(px, py) > 200 && (leaving == 0 || water(px, py) != leaving)) {
 				var route = new java.util.ArrayList<double[]>();
 				for (int k = i; k >= 0; k = from[k])
 					route.add(new double[] {x + (k % n - mid) * WADE_STEP, y + (k / n - mid) * WADE_STEP});

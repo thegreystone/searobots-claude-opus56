@@ -26,9 +26,15 @@ final class Kinematics {
 	 * @param border
 	 *            whether {@code groundTime} is about leaving the arena rather than about the seabed; that
 	 *            may also be what follows an expected hit
+	 * @param edge
+	 *            how close we come to the edge of the arena
+	 * @param veil
+	 *            the longest time that ground hides us from the pursuers, in seconds; for several of them the
+	 *            one it works least well for counts
 	 */
 	record Escape(
-		double hitTime, double closest, double groundTime, boolean border, double endX, double endY, boolean ambush) {
+		double hitTime, double closest, double groundTime, boolean border, double edge, double veil,
+		double endX, double endY, boolean ambush) {
 		/** Seconds until something bad happens, NEVER if nothing does. */
 		double survival() {
 			return Math.min(hitTime, groundTime);
@@ -42,6 +48,8 @@ final class Kinematics {
 
 	/** Pursuer distances at which laying an interceptor in its path works out. */
 	private static final double AMBUSH_NEAR = 340, AMBUSH_FAR = 620;
+	/** Seconds between checks whether pursuers can see us. */
+	private static final int LOOK = 4;
 	/** Cosine of the angle between our course and that of a pursuer up to 40 degrees off our stern. */
 	private static final double ASTERN = 0.965;
 
@@ -112,7 +120,8 @@ final class Kinematics {
 		int n = threats.size();
 		// Position, direction of travel and fuel of every pursuer.
 		double[] tx = new double[n], ty = new double[n], ux = new double[n], uy = new double[n], fuel = new double[n];
-		double[] pace = new double[n];
+		double[] pace = new double[n], drop = new double[n];
+		int[] spell = new int[n], hidden = new int[n];
 		for (int i = 0; i < n; i++) {
 			var t = threats.get(i);
 			tx[i] = t.plane.x;
@@ -122,6 +131,8 @@ final class Kinematics {
 			uy[i] = w < 0.1 ? 1 : t.plane.vy / w;
 			fuel[i] = t.fuelLeft(tick) + 4;
 			pace[i] = t.pace();
+			drop[i] = Double.isFinite(t.depth.pos) && t.pings > 0
+					? (t.depth.pos - z) / Math.max(300, Geo.dist(tx[i] - x, ty[i] - y)) : 0;
 		}
 		double hit = NEVER, closest = NEVER, ground = NEVER, ended = 0;
 		double straight = Math.abs(r) < 0.012 ? 8 : 0, chance = -1;
@@ -130,6 +141,7 @@ final class Kinematics {
 		boolean tight = shoal(sea, x, y, z), border = false;
 		double margin = sea.boundary(x, y);
 		margin = margin < BORDER ? Geo.clamp(margin - 30, 15, 60) : BORDER;
+		double skim = NEVER;
 		// One-second steps throughout.
 		for (double t = 1; t <= horizon; t++) {
 			ended = t;
@@ -150,6 +162,8 @@ final class Kinematics {
 			else if (!tight || t > 45 || sea.peak(x, y) > PASSABLE)
 				ground = t;
 			double edge = sea.boundary(x, y);
+			if (t > 10)
+				skim = Math.min(skim, edge);
 			if (edge > BORDER) {
 				margin = BORDER;
 			} else if (edge < margin) {
@@ -194,6 +208,11 @@ final class Kinematics {
 				}
 				if (d < 40 && hit == NEVER)
 					hit = t;
+				if (t % LOOK == 0 && hit == NEVER) {
+					// Its depth approaches ours in step with the range.
+					spell[i] = d > 250 && !sea.sees(x, y, rise, tx[i], ty[i], Math.min(-5, rise + drop[i] * d)) ? spell[i] + LOOK : 0;
+					hidden[i] = Math.max(hidden[i], spell[i]);
+				}
 			}
 			// A straight stretch with the pursuer at the right distance is room for an interceptor.
 			straight = Math.abs(r) < 0.012 ? straight + 1 : 0;
@@ -219,7 +238,10 @@ final class Kinematics {
 			ground = ended;
 			border = sea.boundary(x, y) < 500;
 		}
-		return new Escape(hit, closest, ground, border, x, y, ambush);
+		int veil = n == 0 ? 0 : 1000;
+		for (int h1 : hidden)
+			veil = Math.min(veil, h1);
+		return new Escape(hit, closest, ground, border, skim, veil, x, y, ambush);
 	}
 
 	/**
