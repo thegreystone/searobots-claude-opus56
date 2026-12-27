@@ -24,6 +24,8 @@ public final class OpusSubmarine implements SubmarineController {
 	/** How much more margin a shot needs for every salvo that missed. */
 	static double LESSON = 200;
 	private int salvos;
+	/** How much more doubt an interceptor may have while there are this many more torpedoes than pursuers. */
+	static double LAX = 2, SPARE = 1;
 	/** Seconds a torpedo runs before it starts pinging. */
 	static double SILENT = 0;
 	private static final double ASTERN = -4;
@@ -1106,13 +1108,16 @@ public final class OpusSubmarine implements SubmarineController {
 		ThreatBoard.Track prey = null;
 		ThreatBoard.Line course = null;
 		double nearest = 1e9, hold = 0;
+		long until = -1;
+		// With torpedoes to spare even a doubtful shot beats being hit.
+		double lax = self.torpedoesRemaining() > threats.enemy().size() + SPARE ? LAX : 1;
 		for (var t : threats.enemy()) {
 			if (tick <= t.screenedUntil || t.lastPing != tick)
 				continue;
 			// Whatever an earlier interceptor did to it, only echoes from after that count.
 			long since = Math.max(Math.max(tick - 1500, t.born + 150), t.screenedUntil - 125);
 			var habit = threats.habit(t, since, tick, me, g.x(), g.y(), t.cruise());
-			if (habit == null || habit.line().sigma() > 25)
+			if (habit == null || habit.line().sigma() > 25 * lax)
 				continue;
 			var line = habit.line();
 			Kinematics.Meeting m = null;
@@ -1125,7 +1130,7 @@ public final class OpusSubmarine implements SubmarineController {
 			// Waiting makes the meeting more certain, but it also comes closer to us.
 			double bent = spread(habit, line, me, g, m.time());
 			double doubt = Math.hypot(Math.hypot(line.sigma(), 0.3 * m.time()), Math.hypot(bent, m.miss()));
-			if (doubt > (m.time() < 36 ? MISS_SOON : MISS_LATER))
+			if (doubt > lax * (m.time() < 36 ? MISS_SOON : MISS_LATER))
 				continue;
 			if (m.miss() < 25 && m.gap() > 100 && m.time() < 48 && t.distance(me) < nearest
 					&& clearRun(self, STRAIGHT * m.time() + 1)) {
@@ -1135,17 +1140,16 @@ public final class OpusSubmarine implements SubmarineController {
 				double pass = depthIn(self, m.time())
 						+ (line.z() - me.z()) * Math.min(1, m.gap() / Math.max(50, Math.hypot(line.x() - me.x(), line.y() - me.y())));
 				course = line.reaching(pass, m.time());
-				t.screenedUntil = tick + (long) (m.time() * 50) + 150;
+				until = tick + (long) (m.time() * 50) + 150;
 				hold = STRAIGHT * m.time();
 			}
 		}
 		if (prey == null)
 			return false;
 		double pass = passingDepth(self, g);
-		if (Double.isNaN(pass)) {
-			prey.screenedUntil = -1;
+		if (Double.isNaN(pass))
 			return false;
-		}
+		prey.screenedUntil = until;
 		var m = new Mission(Mission.Kind.SCREEN, tick, course.x(), course.y(), course.z(), course.vx(), course.vy(),
 				course.vz(), course.sigma(), me.x(), me.y(), me.z(), g.x(), g.y(), pass);
 		out.launchTorpedo(new TorpedoLaunchCommand(self.pose().heading(), 0, config.minFuseRadius(), m.encode()));
