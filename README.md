@@ -23,6 +23,8 @@ studied only through match results, physical events and status text.
   further ahead) and sends an interceptor to a point on that path. Against a pursuer astern the interceptor dips under our
   own hull, idles on the line and detonates as the pursuer draws level. When there is no room to run, the submarine holds
   its course and meets the torpedoes head-on.
+- **It rams.** A collision costs both hulls the same, so whoever has more left wins it. Once the enemy has nothing left to
+  shoot with and is worse off than we are, the submarine runs them down.
 - **It keeps off the rocks.** Courses are checked against terrain and border a minute or more ahead; in a dead end it backs
   out and swings the bow round like a car in a narrow street. Stranded among shoals, it surfaces and creeps out over the
   lowest saddle, stern first if there is no room to turn.
@@ -50,7 +52,7 @@ mvn -Pmatch33     # sample matches
 ```
 
 The benches used during development live next to the tests: `Arena` (headless matches), `Dodge` (evasion, in open water or real terrain), `TorpedoRange`,
-`TorpedoGround` and `Reach` (weapon accuracy), `NavCheck` and `HelmCheck` (navigation), `FindBench`,
+`TorpedoGround` and `Reach` (weapon accuracy), `Surprise` and `Burn` (torpedo launches and fuel), `RamBench` (running down an unarmed enemy), `NavCheck`, `HelmCheck` and `Traps` (navigation), `FindBench`,
 `SonarBench`, `Basins` and `Doors` (search). `.hillclimb/JOURNAL.md` records what
 was tried and what it was worth; `.hillclimb/env.sh` has the shell helpers.
 
