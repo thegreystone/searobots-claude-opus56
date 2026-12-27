@@ -68,8 +68,20 @@ public final class Arena {
 			String entry = all.substring(all.indexOf("\"slug\" : \"" + slug + "\""));
 			String cls = entry.replaceFirst("(?s).*?\"controllerClass\" : \"([^\"]+)\".*", "$1");
 			String jar = entry.replaceFirst("(?s).*?\"jarFile\" : \"([^\"]+)\".*", "$1");
-			var loader = new java.net.URLClassLoader(new java.net.URL[] {dir.resolve(jar).toUri().toURL()}, Arena.class.getClassLoader());
+			// Older versions of ourselves share our package: the jar comes first.
+			var loader = new java.net.URLClassLoader(new java.net.URL[] {dir.resolve(jar).toUri().toURL()}, Arena.class.getClassLoader()) {
+				@Override
+				protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+					synchronized (getClassLoadingLock(name)) {
+						if (name.startsWith("se.hirt.searobots.sub.") && findLoadedClass(name) == null && findResource(name.replace('.', '/') + ".class") != null)
+							return findClass(name);
+					}
+					return super.loadClass(name, resolve);
+				}
+			};
 			var c = Class.forName(cls, true, loader).getDeclaredConstructor();
+			if (c.getDeclaringClass().getClassLoader() != loader)
+				throw new IllegalStateException("not from " + jar);
 			return () -> {
 				try {
 					return (SubmarineController) c.newInstance();

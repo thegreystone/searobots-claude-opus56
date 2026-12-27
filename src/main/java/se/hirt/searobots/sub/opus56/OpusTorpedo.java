@@ -74,7 +74,8 @@ final class OpusTorpedo implements TorpedoController {
 		owner.predict(dt);
 
 		output.setThrottle(1.0);
-		output.activeSonarPing();
+		if (mission.kind() != Mission.Kind.HUNT || (input.tick() - launchTick) * dt >= OpusSubmarine.SILENT)
+			output.activeSonarPing();
 		switch (mission.kind()) {
 		case SCREEN -> {
 			screen(input, output);

@@ -21,6 +21,11 @@ public final class OpusSubmarine implements SubmarineController {
 	static double CHASE = 8.5;
 	/** How much the approach minds that a damaged hull cannot run as fast: 0 not at all, 1 fully. */
 	static double HURT = 0;
+	/** How much more margin a shot needs for every salvo that missed. */
+	static double LESSON = 200;
+	private int salvos;
+	/** Seconds a torpedo runs before it starts pinging. */
+	static double SILENT = 0;
 	private static final double ASTERN = -4;
 	/** Creeping out of a hollow among the shoals. */
 	private static final double WADE_SPEED = 3, WADE_BACK = -2.5;
@@ -154,6 +159,7 @@ public final class OpusSubmarine implements SubmarineController {
 		lastPing = -10_000;
 		lastShot = -10_000;
 		salvoLeft = 0;
+		salvos = 0;
 		steadyHeading = 0;
 		steadySince = 0;
 		holdUntil = 0;
@@ -378,6 +384,11 @@ public final class OpusSubmarine implements SubmarineController {
 		planPing(in, out, incoming, distance);
 	}
 
+	/** Whoever has slipped away from us before will do so again: the next salvo has to be a better one. */
+	private double sureShot() {
+		return SURE_SHOT + LESSON * Math.max(0, salvos - hits);
+	}
+
 	/** Slow and attentive, unless they are running away: then they have to turn round before they can shoot. */
 	private double attackSpeed(Vec3 me) {
 		double dx = target.plane.x - me.x(), dy = target.plane.y - me.y();
@@ -399,6 +410,7 @@ public final class OpusSubmarine implements SubmarineController {
 		Vec3 me = self.pose().position();
 		double ex = target.plane.x, ey = target.plane.y, evx = target.plane.vx, evy = target.plane.vy;
 		double best = Double.NEGATIVE_INFINITY, choice = direct, cruise = attackSpeed(me);
+		double sure = sureShot();
 		double flight = 15 + HURT * (Helm.topSpeed(self.hp()) - 15);
 		// Whoever is caught bow on needs half a circle before the running starts.
 		double oblique = OBLIQUE * Geo.clamp((3900 - target.distance(me)) / 500, 0, 1);
@@ -415,7 +427,7 @@ public final class OpusSubmarine implements SubmarineController {
 			double facing = Geo.bearing(fx, fy, x, y);
 			double danger = Kinematics.catchMargin(fx, fy, facing, 6, x, y, v * Math.sin(n), v * Math.cos(n), 4, flight);
 			double chance = Kinematics.catchMargin(x, y, n, v, fx, fy, evx, evy, 1.5, targetTop());
-			double score = Math.min(chance, SURE_SHOT) - 4 * Math.max(0, danger + safety)
+			double score = Math.min(chance, sure) - 4 * Math.max(0, danger + safety)
 					- 60 * Math.abs(Geo.turn(direct, h)) + oblique * Math.min(1.2, Math.abs(Geo.turn(direct, h))) - 25 * Math.abs(Geo.turn(heading, h));
 			if (score > best) {
 				best = score;
@@ -812,6 +824,16 @@ public final class OpusSubmarine implements SubmarineController {
 			status = "STAND";
 			return;
 		}
+		Vec3 me = self.pose().position();
+		double out = Geo.bearing(0, 0, me.x(), me.y());
+		if (plan.ground < 30 && sea.boundary(me.x(), me.y()) < 320 && Math.abs(Geo.turn(self.pose().heading(), out)) < 1.3
+				&& Kinematics.canBack(self, out, sea)) {
+			// Bow to the edge and no room to turn: whatever hits us costs less than leaving the arena.
+			heading = out;
+			speed = ASTERN;
+			status = "EDGE";
+			return;
+		}
 		follow(self, plan, 15);
 		status = plan.time < Kinematics.NEVER ? "EVADE " + (int) plan.time : "OUTRUN";
 	}
@@ -1047,7 +1069,9 @@ public final class OpusSubmarine implements SubmarineController {
 			return;
 		double margin = Kinematics.catchMargin(me.x(), me.y(), self.pose().heading(), Math.max(0, self.surgeSpeed()),
 				target.plane.x, target.plane.y, target.plane.vx, target.plane.vy, 1.5, top);
-		if (doomed ? margin > -250 : margin > SURE_SHOT && lineOpen(me)) {
+		if (doomed ? margin > -250 : margin > sureShot() && lineOpen(me)) {
+			if (!doomed)
+				salvos++;
 			salvoLeft = Math.min(2, self.torpedoesRemaining());
 			launch(in, out);
 		}
