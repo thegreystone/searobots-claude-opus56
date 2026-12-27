@@ -26,6 +26,8 @@ public final class OpusSubmarine implements SubmarineController {
 	private int salvos;
 	/** How much more doubt an interceptor may have while there are this many more torpedoes than pursuers. */
 	static double LAX = 2, SPARE = 1;
+	/** Seconds without a launch, for each torpedo the enemy may have left, after which we take it for empty. */
+	static double QUIET = 1200;
 	/** Seconds a torpedo runs before it starts pinging. */
 	static double SILENT = 0;
 	private static final double ASTERN = -4;
@@ -325,7 +327,7 @@ public final class OpusSubmarine implements SubmarineController {
 			wantSpeed = 9;
 		} else if (fresh && target.ranged()) {
 			double brg = Geo.bearing(me.x(), me.y(), target.plane.x, target.plane.y);
-			boolean disarmed = threats.enemyLaunches() >= MAGAZINE && incoming.isEmpty();
+			boolean disarmed = incoming.isEmpty() && dry(tick);
 			if (RAM > 1 || disarmed && canRam(self)) {
 				status = "RAM";
 				ram(self, tick);
@@ -398,7 +400,7 @@ public final class OpusSubmarine implements SubmarineController {
 			wantHeading = holdHeading;
 			wantSpeed = 14;
 			trapped = false;
-		} else if (incoming.isEmpty() && threats.enemyLaunches() < MAGAZINE && !status.equals("OPEN") && !status.equals("RAM")) {
+		} else if (incoming.isEmpty() && !dry(tick) && !status.equals("OPEN") && !status.equals("RAM")) {
 			checkRetreat(self, tick);
 			if (trapped) {
 				double unseen = (tick - cleanTick) / 50.0;
@@ -410,6 +412,15 @@ public final class OpusSubmarine implements SubmarineController {
 		}
 		chooseCourse(self, wantHeading, wantSpeed, incoming, tick);
 		planPing(in, out, incoming, distance);
+	}
+
+	/**
+	 * Has the enemy fired everything it had? We may have missed a launch or two, but nobody who can
+	 * still shoot waits forever.
+	 */
+	private boolean dry(long tick) {
+		int left = MAGAZINE - threats.enemyLaunches();
+		return left <= 0 || left < MAGAZINE && (tick - threats.lastLaunch()) / 50.0 > QUIET * left;
 	}
 
 	/**
@@ -1120,8 +1131,8 @@ public final class OpusSubmarine implements SubmarineController {
 
 	/** How far off a torpedo may be by then if it steers a little differently from what we think. */
 	private static double spread(ThreatBoard.Habit habit, ThreatBoard.Line line, Vec3 me, Vec3 g, double time) {
-		double less = line.apart(habit.line().bend(me.x(), me.y(), g.x(), g.y(), time, habit.share() - habit.sigma()), time);
-		double more = line.apart(habit.line().bend(me.x(), me.y(), g.x(), g.y(), time, habit.share() + habit.sigma()), time);
+		double less = line.apart(habit.line().bend(habit.drive(), me.x(), me.y(), g.x(), g.y(), time, habit.share() - habit.sigma()), time);
+		double more = line.apart(habit.line().bend(habit.drive(), me.x(), me.y(), g.x(), g.y(), time, habit.share() + habit.sigma()), time);
 		// One of the two may already have run past us, which says nothing about the path before that.
 		return Math.min(less, more);
 	}
@@ -1199,14 +1210,14 @@ public final class OpusSubmarine implements SubmarineController {
 				continue;
 			// Whatever an earlier interceptor did to it, only echoes from after that count.
 			long since = Math.max(Math.max(tick - 1500, t.born + 150), t.screenedUntil - 125);
-			var habit = threats.habit(t, since, tick, me, g.x(), g.y(), t.cruise());
+			var habit = threats.habit(t, since, tick, me, g.x(), g.y(), threats.cruise(t));
 			if (habit == null || habit.line().sigma() > 25 * lax)
 				continue;
 			var line = habit.line();
 			Kinematics.Meeting m = null;
 			for (int i = 0; i < 3; i++) {
 				if (m != null)
-					line = habit.line().bend(me.x(), me.y(), g.x(), g.y(), m.time(), habit.share());
+					line = habit.line().bend(habit.drive(), me.x(), me.y(), g.x(), g.y(), m.time(), habit.share());
 				m = Kinematics.meeting(me.x(), me.y(), g.x(), g.y(), self.pose().heading(), line.x(), line.y(), line.vx(),
 						line.vy());
 			}
@@ -1300,7 +1311,7 @@ public final class OpusSubmarine implements SubmarineController {
 			Kinematics.Meeting m = null;
 			for (int i = 0; i < 3; i++) {
 				if (m != null)
-					line = habit.line().bend(me.x(), me.y(), g.x(), g.y(), m.time(), habit.share());
+					line = habit.line().bend(habit.drive(), me.x(), me.y(), g.x(), g.y(), m.time(), habit.share());
 				m = Kinematics.encounter(me.x(), me.y(), g.x(), g.y(), self.pose().heading(), line.x(), line.y(), line.vx(),
 						line.vy());
 			}

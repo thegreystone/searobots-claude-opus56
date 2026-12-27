@@ -1,8 +1,10 @@
 package se.hirt.searobots.sub.opus56;
 
+import se.hirt.searobots.api.CurrentField;
 import se.hirt.searobots.api.ExplosionEvent;
 import se.hirt.searobots.api.SonarContact;
 import se.hirt.searobots.api.SubmarineInput;
+import se.hirt.searobots.api.Vec2;
 import se.hirt.searobots.api.Vec3;
 
 import java.util.ArrayList;
@@ -19,7 +21,7 @@ final class ThreatBoard {
 	/** Seconds a torpedo out of fuel may need to hit the ground. */
 	private static double SINKING = 110;
 	/** What a torpedo makes in a long chase, small corrections included. */
-	private static final double CRUISE = 22.8;
+	private static final double CRUISE = 22.9;
 	/** Average over its first minute, when it still turns and dives a lot. */
 	static final double FRESH = 22.2;
 
@@ -33,7 +35,28 @@ final class ThreatBoard {
 	 * its nose on the target and curves in behind, one is a straight collision course, and those that
 	 * misjudge the time to impact aim further ahead still.
 	 */
-	record Habit(double share, double sigma, Line line) {
+	record Habit(double share, double sigma, Line line, Drive drive) {
+	}
+
+	/** What moves a torpedo along: its own speed through the water, and the current it runs in. */
+	record Drive(double speed, CurrentField currents) {
+
+		/** Speed over ground on a given track. */
+		double over(double course, double z) {
+			if (currents == null)
+				return speed;
+			Vec2 c = currents.currentAt(z);
+			double sin = Math.sin(course), cos = Math.cos(course), across = c.x() * cos - c.y() * sin;
+			return c.x() * sin + c.y() * cos + Math.sqrt(Math.max(1, speed * speed - across * across));
+		}
+
+		/** Metres made through the water between two echoes. */
+		double through(Echo a, Echo b, double time) {
+			if (currents == null)
+				return Geo.dist(b.x - a.x, b.y - a.y);
+			Vec2 c = currents.currentAt(0.5 * (a.z + b.z));
+			return Geo.dist(b.x - a.x - c.x() * time, b.y - a.y - c.y() * time);
+		}
 	}
 
 	/** Position and velocity of something running straight. */
@@ -42,17 +65,18 @@ final class ThreatBoard {
 		/**
 		 * The same torpedo's line as it will be after {@code time} seconds, extrapolated back to now.
 		 *
+		 * @param drive
+		 *            what moves it
 		 * @param share
 		 *            how far ahead of its target it aims, see {@link Habit}
 		 */
-		Line bend(double mx, double my, double mvx, double mvy, double time, double share) {
-			double speed = Math.hypot(vx, vy);
+		Line bend(Drive drive, double mx, double my, double mvx, double mvy, double time, double share) {
 			double px = x, py = y, wx = vx, wy = vy, dt = 0.25;
 			for (double t = 0; t < time; t += dt) {
 				double cx = mx + mvx * t, cy = my + mvy * t;
 				if (Math.hypot(cx - px, cy - py) < 60)
 					break;
-				double course = aim(px, py, cx, cy, mvx, mvy, share);
+				double course = aim(px, py, cx, cy, mvx, mvy, share), speed = drive.over(course, z + vz * t);
 				wx = speed * Math.sin(course);
 				wy = speed * Math.cos(course);
 				px += wx * dt;
@@ -121,66 +145,72 @@ final class ThreatBoard {
 			return FUEL_SECONDS - headStart - (tick - born) / 50.0;
 		}
 
+		/** How well a way of steering explains the echoes: where that puts it now, and by how much it misses them. */
+		private record Fit(double x, double y, double cost, double misfit, double sigma) {
+		}
+
+		/** Runs a pursuer with a given habit backwards through its echoes; those older than {@code memory} seconds count less. */
+		private Fit fit(Line line, Drive drive, long since, long now, Wake wake, double share, double memory) {
+			double sx = line.x, sy = line.y;
+			for (int pass = 0;; pass++) {
+				double px = sx, py = sy, t = 0;
+				double a = 1e-6, b = 0, c = 1e-6, u = 0, w = 0, sum = 0, total = 0;
+				for (int i = echoes.size() - 1; i >= 0 && echoes.get(i).tick >= since; i--) {
+					Echo e = echoes.get(i);
+					double back = (now - e.tick) / 50.0;
+					while (t < back - 1e-6) {
+						double dt = Math.min(0.5, back - t);
+						int w0 = wake.at(now - 50 * t);
+						double course = Line.aim(px, py, wake.x[w0], wake.y[w0], wake.vx[w0], wake.vy[w0], share);
+						double speed = drive.over(course, e.z);
+						px -= speed * Math.sin(course) * dt;
+						py -= speed * Math.cos(course) * dt;
+						t += dt;
+					}
+					double dx = e.x - px, dy = e.y - py, sin = Math.sin(e.bearing), cos = Math.cos(e.bearing);
+					double fresh = Math.exp(-back / memory), wr = fresh / (e.sr * e.sr), wc = fresh / (e.sc * e.sc);
+					double xx = wr * sin * sin + wc * cos * cos, yy = wr * cos * cos + wc * sin * sin;
+					double xy = (wr - wc) * sin * cos;
+					a += xx;
+					b += xy;
+					c += yy;
+					u += xx * dx + xy * dy;
+					w += xy * dx + yy * dy;
+					sum += xx * dx * dx + 2 * xy * dx * dy + yy * dy * dy;
+					total += fresh;
+				}
+				double det = a * c - b * b;
+				if (pass == 2)
+					return new Fit(sx, sy, sum, sum / Math.max(0.5, total), Math.sqrt((a + c) / det));
+				sx += (c * u - b * w) / det;
+				sy += (a * w - b * u) / det;
+			}
+		}
+
 		/**
 		 * Works out how this torpedo steers by running each possible habit backwards through its echoes.
 		 *
 		 * @param line
 		 *            roughly where it is now
+		 * @param drive
+		 *            what moves it
 		 * @param usual
 		 *            the share to expect
 		 * @param spread
 		 *            how far it may be from that
 		 */
-		private Habit habit(Line line, long since, long now, Wake wake, double usual, double spread) {
-			double speed = Math.hypot(line.vx, line.vy);
-			double[] cost = new double[HABITS], xs = new double[HABITS], ys = new double[HABITS];
+		private Habit habit(Line line, Drive drive, long since, long now, Wake wake, double usual, double spread) {
+			double[] cost = new double[HABITS];
+			Fit fit = null;
 			int best = 0;
-			double sigma = 0, misfit = 0;
 			for (int k = 0; k < HABITS; k++) {
-				double share = k * HABIT_STEP, sx = line.x, sy = line.y;
-				for (int pass = 0; pass < 3; pass++) {
-					double px = sx, py = sy, t = 0;
-					double a = 1e-6, b = 0, c = 1e-6, u = 0, w = 0, sum = 0, total = 0;
-					for (int i = echoes.size() - 1; i >= 0 && echoes.get(i).tick >= since; i--) {
-						Echo e = echoes.get(i);
-						double back = (now - e.tick) / 50.0;
-						while (t < back - 1e-6) {
-							double dt = Math.min(0.5, back - t);
-							int w0 = wake.at(now - 50 * t);
-							double course = Line.aim(px, py, wake.x[w0], wake.y[w0], wake.vx[w0], wake.vy[w0], share);
-							px -= speed * Math.sin(course) * dt;
-							py -= speed * Math.cos(course) * dt;
-							t += dt;
-						}
-						double dx = e.x - px, dy = e.y - py, sin = Math.sin(e.bearing), cos = Math.cos(e.bearing);
-						// Many only learn to lead as they go, so what it did lately counts most.
-						double fresh = Math.exp(-back / MEMORY), wr = fresh / (e.sr * e.sr), wc = fresh / (e.sc * e.sc);
-						double xx = wr * sin * sin + wc * cos * cos, yy = wr * cos * cos + wc * sin * sin;
-						double xy = (wr - wc) * sin * cos;
-						a += xx;
-						b += xy;
-						c += yy;
-						u += xx * dx + xy * dy;
-						w += xy * dx + yy * dy;
-						sum += xx * dx * dx + 2 * xy * dx * dy + yy * dy * dy;
-						total += fresh;
-					}
-					if (pass == 2) {
-						cost[k] = sum + Geo.sq((share - usual) / spread);
-						if (k == 0 || cost[k] < cost[best]) {
-							misfit = sum / Math.max(0.5, total);
-							sigma = Math.sqrt((a + c) / (a * c - b * b));
-						}
-					} else {
-						double det = a * c - b * b;
-						sx += (c * u - b * w) / det;
-						sy += (a * w - b * u) / det;
-					}
-				}
-				xs[k] = sx;
-				ys[k] = sy;
-				if (cost[k] < cost[best])
+				// Many only learn to lead as they go, so what it did lately counts most.
+				var f = fit(line, drive, since, now, wake, k * HABIT_STEP, MEMORY);
+				cost[k] = f.cost + Geo.sq((k * HABIT_STEP - usual) / spread);
+				if (k == 0 || cost[k] < cost[best]) {
+					fit = f;
 					best = k;
+				}
 			}
 			int mid = Math.max(1, Math.min(HABITS - 2, best));
 			double bow = cost[mid - 1] - 2 * cost[mid] + cost[mid + 1];
@@ -188,12 +218,12 @@ final class ThreatBoard {
 			double share = (mid + off) * HABIT_STEP;
 			double unsure = bow > 1e-6 ? Math.min(PRIOR, HABIT_STEP * Math.sqrt(2 / bow)) : PRIOR;
 			// Something that does not fit any habit is not after us, or not yet.
-			return new Habit(share, unsure, new Line(xs[best], ys[best], line.z, line.vx, line.vy, line.vz,
-					sigma * Math.max(1, Math.sqrt(misfit))));
+			return new Habit(share, unsure, new Line(fit.x, fit.y, line.z, line.vx, line.vy, line.vz,
+					fit.sigma * Math.max(1, Math.sqrt(fit.misfit))), drive);
 		}
 
 		/** Start for {@link #habit}: the last echo carried on to now. Null when there are too few echoes. */
-		Line rough(long since, long now, Vec3 me, double vx, double vy, double speed) {
+		Line rough(Drive drive, long since, long now, Vec3 me, double vx, double vy) {
 			Echo last = null;
 			int n = 0;
 			double slope = 0, weight = 0;
@@ -208,6 +238,7 @@ final class ThreatBoard {
 			if (n < 2)
 				return null;
 			double course = Line.aim(last.x, last.y, me.x(), me.y(), vx, vy, 1), age = (now - last.tick) / 50.0;
+			double speed = drive.over(course, last.z);
 			double sin = Math.sin(course), cos = Math.cos(course);
 			double x = last.x + speed * age * sin, y = last.y + speed * age * cos;
 			// On a collision course the height difference shrinks in step with the range.
@@ -217,16 +248,17 @@ final class ThreatBoard {
 			return new Line(x, y, me.z() + rise, speed * sin, speed * cos, -rise / left, 50);
 		}
 
-		/** Speed through a long chase; most torpedoes run flat out, some do not. */
-		double cruise() {
+		/** Speed through a long chase; most torpedoes keep up with the rest of their kind, some do not. */
+		private double cruise(Drive drive, double usual) {
 			int n = echoes.size();
 			double way = 0, time = 0;
 			for (int i = n - 1; i >= 4 && time < 100; i -= 4) {
 				Echo a = echoes.get(i - 4), b = echoes.get(i);
-				way += Math.hypot(b.x - a.x, b.y - a.y);
-				time += (b.tick - a.tick) / 50.0;
+				double dt = (b.tick - a.tick) / 50.0;
+				way += drive.through(a, b, dt);
+				time += dt;
 			}
-			return time > 45 && way / time < 20.5 ? way / time : CRUISE;
+			return time > 45 && way / time < 20.5 ? way / time : usual;
 		}
 
 		/** Speed to expect of it in a chase. One of our interceptors may have bent its fins or screw. */
@@ -273,8 +305,16 @@ final class ThreatBoard {
 	private final List<Track> ghosts = new ArrayList<>();
 	/** Enemy torpedoes whose steering we got a good look at. */
 	private final List<Track> studied = new ArrayList<>();
+	/** Sum and number of the speeds our echoes gave for their torpedoes, fading over time. Each is off by 2 m/s or so. */
+	private double timed, timings;
+	private long timedAt;
+	/** Seconds after which an echo counts half as much or so, and how many boats hold their torpedoes back. */
+	private static final double FADE = 100, SLOWER = 0.4;
+	private CurrentField currents;
 	private long pingTick = -1;
 	private int enemyLaunches;
+	/** When we noticed the latest of them. */
+	private long lastLaunch;
 	/** Those among them that answered two pings, which leaves little doubt. */
 	private int confirmed;
 	/** Our own position. */
@@ -337,7 +377,8 @@ final class ThreatBoard {
 	 * expect. Null when there are too few echoes.
 	 */
 	Habit habit(Track t, long since, long now, Vec3 me, double vx, double vy, double speed) {
-		var line = t.rough(since, now, me, vx, vy, speed);
+		var drive = new Drive(speed, currents);
+		var line = t.rough(drive, since, now, me, vx, vy);
 		if (line == null)
 			return null;
 		double weight = 1 / (PRIOR * PRIOR), sum = weight;
@@ -348,7 +389,7 @@ final class ThreatBoard {
 				sum += w * o.share;
 			}
 		}
-		var h = t.habit(line, since, now, wake, sum / weight, Math.min(PRIOR, Math.sqrt(1 / weight + 0.07)));
+		var h = t.habit(line, drive, since, now, wake, sum / weight, Math.min(PRIOR, Math.sqrt(1 / weight + 0.07)));
 		if (h.sigma < Math.min(0.3, t.shareSigma) && h.line.sigma < 25) {
 			t.share = h.share;
 			t.shareSigma = h.sigma;
@@ -356,6 +397,23 @@ final class ThreatBoard {
 				studied.add(t);
 		}
 		return h;
+	}
+
+	/**
+	 * Speed through the water at which a pursuer will go on. Most boats drive their torpedoes flat
+	 * out, the others hold back by a metre per second or so, and echoes only tell which after a while.
+	 */
+	double cruise(Track t) {
+		return t.cruise(new Drive(0, currents), timings == 0 ? CRUISE : likely(timed / timings, 4 / timings));
+	}
+
+	/** Weighs a measured speed against what we know about torpedoes in general. */
+	private static double likely(double v, double blur) {
+		double wide = blur + 0.25;
+		double flatOut = (1 - SLOWER) * Math.exp(-Geo.sq(v - CRUISE) / (2 * blur)) / Math.sqrt(blur);
+		double slower = SLOWER * Math.exp(-Geo.sq(v - CRUISE + 1) / (2 * wide)) / Math.sqrt(wide);
+		double other = (v * 0.25 + (CRUISE - 1) * blur) / wide;
+		return (flatOut * CRUISE + slower * Math.min(CRUISE, other)) / (flatOut + slower);
 	}
 
 	/** Takes note of how the torpedoes around us steer. */
@@ -369,6 +427,10 @@ final class ThreatBoard {
 	/** Lowest plausible number of torpedoes the enemy has fired so far. */
 	int enemyLaunches() {
 		return enemyLaunches;
+	}
+
+	long lastLaunch() {
+		return lastLaunch;
 	}
 
 	int confirmed() {
@@ -401,6 +463,7 @@ final class ThreatBoard {
 		var self = in.self();
 		Vec3 me = self.pose().position();
 		here = me;
+		currents = in.environment().currentField();
 		wake.add(tick, me, in.groundVelocity());
 		for (Track t : tracks) {
 			t.matched = false;
@@ -464,6 +527,7 @@ final class ThreatBoard {
 			t.counted = old.counted;
 		} else {
 			enemyLaunches++;
+			lastLaunch = tick;
 		}
 	}
 
@@ -548,7 +612,7 @@ final class ThreatBoard {
 		return t;
 	}
 
-	private record Echo(long tick, double slope, double x, double y, double z, boolean sure, double bearing, double range, double flat, double sr, double sc) {
+	private record Echo(long tick, double slope, double x, double y, double z, boolean sure, double bearing, double range, double flat, double sr, double sc, double water) {
 	}
 
 	/** Matches the echoes of one ping to tracks, best pairs first, never two echoes to one track. */
@@ -560,7 +624,7 @@ final class ThreatBoard {
 			double z = Double.isFinite(c.estimatedDepth()) ? c.estimatedDepth() : me.z();
 			double flat = Math.sqrt(Math.max(1, c.range() * c.range() - Geo.sq(z - me.z())));
 			echoes.add(new Echo(tick, (z - me.z()) / Math.max(40, flat), me.x() + flat * Math.sin(c.bearing()), me.y() + flat * Math.cos(c.bearing()), z,
-					c.classification() == SonarContact.Classification.TORPEDO, c.bearing(), c.range(), flat, Math.max(1, 0.022 * c.range()), Math.max(1, flat * 0.007)));
+					c.classification() == SonarContact.Classification.TORPEDO, c.bearing(), c.range(), flat, Math.max(1, 0.022 * c.range()), Math.max(1, flat * 0.007), c.estimatedSpeed()));
 		}
 		var free = new ArrayList<>(tracks);
 		while (!echoes.isEmpty()) {
@@ -613,6 +677,13 @@ final class ThreatBoard {
 		}
 		t.echoes.add(e);
 		t.missed = 0;
+		if (!t.own && e.sure && e.water > 0 && t.screenedUntil < 0 && t.fuelLeft(tick) > 0 && tick > t.born + 1500) {
+			double keep = Math.exp((timedAt - tick) / 50.0 / FADE);
+			timedAt = tick;
+			timed = keep * timed + e.water;
+			timings = keep * timings + 1;
+		}
+
 	}
 
 	private boolean nearOwn(double x, double y, long tick) {
