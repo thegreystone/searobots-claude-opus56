@@ -81,6 +81,14 @@ final class Seabed {
 		return true;
 	}
 
+	/** Length of clear water straight ahead, up to a limit. */
+	double clear(double x, double y, double heading, double limit) {
+		double s = 0, dx = Math.sin(heading), dy = Math.cos(heading);
+		while (s < limit && (s < 40 || peak(x + s * dx, y + s * dy) < SHOAL) && boundary(x + s * dx, y + s * dy) > Math.min(150, boundary(x, y) - 5))
+			s += 20;
+		return s;
+	}
+
 	double boundary(double x, double y) {
 		return area.distanceToBoundary(x, y);
 	}
@@ -101,6 +109,8 @@ final class Seabed {
 	/** Ground above this blocks a route. */
 	static final double SHOAL = -64;
 	private static final int CHART_CELL = 2;
+	/** What a step costs close to the edge, and where we got stuck before. */
+	private static final float RIM = 40, SNAG = 25;
 	private int chartCols, chartRows;
 	private double chartStep;
 	private float[] chartCost;
@@ -128,7 +138,7 @@ final class Seabed {
 				float cost = 1 + 2.5f * (float) Geo.clamp((top + 170) / 100, 0, 1);
 				// Out of bounds in practice, but a route has to start and end somewhere.
 				if (top > SHOAL || border < 250)
-					cost = top <= WALL && border >= 250 ? 12 : 2000;
+					cost = top > WALL || border < 120 ? 2000 : border >= 250 ? 12 : RIM;
 				chartCost[r * chartCols + c] = cost;
 				chartTop[r * chartCols + c] = border < 250 ? 0 : (float) top;
 			}
@@ -136,6 +146,18 @@ final class Seabed {
 		reached = new float[chartCols * chartRows];
 		cameFrom = new int[chartCols * chartRows];
 		heap = new long[4096];
+	}
+
+	/** Makes routes keep away from a place where we got stuck. */
+	void avoid(double x, double y, double radius) {
+		int n = (int) Math.ceil(radius / chartStep);
+		for (int dr = -n; dr <= n; dr++) {
+			for (int dc = -n; dc <= n; dc++) {
+				double px = x + dc * chartStep, py = y + dr * chartStep;
+				if (Math.hypot(px - x, py - y) <= radius && Math.abs(px) < -x0 && Math.abs(py) < -y0)
+					chartCost[chartIndex(px, py)] += SNAG;
+			}
+		}
 	}
 
 	private int chartIndex(double x, double y) {

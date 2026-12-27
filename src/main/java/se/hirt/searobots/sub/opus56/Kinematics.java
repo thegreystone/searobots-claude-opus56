@@ -280,6 +280,28 @@ final class Kinematics {
 		return true;
 	}
 
+	/** Seconds until we touch something, sailing slowly ahead or astern with the rudder hard over towards a heading. */
+	static int room(SubmarineState self, double toward, double speed, Seabed sea) {
+		Vec3 p = self.pose().position();
+		double x = p.x(), y = p.y(), h = self.pose().heading(), v = self.surgeSpeed(), z = Math.max(p.z(), -50);
+		boolean tight = shoal(sea, x, y, z);
+		for (int t = 0; t < 60; t++) {
+			double edge = sea.boundary(x, y);
+			v += Geo.clamp(speed - v, -0.15, 0.15);
+			double turn = Helm.maxTurnRate(v, self.hp());
+			h += Geo.clamp(Geo.turn(h, toward), -turn, turn);
+			x += v * Math.sin(h);
+			y += v * Math.cos(h);
+			if (sea.boundary(x, y) < Math.min(110, edge))
+				return t;
+			if (!shoal(sea, x, y, z))
+				tight = false;
+			else if (!tight || t > 45)
+				return t;
+		}
+		return 60;
+	}
+
 	/** Can we run straight for that long and still turn away from whatever is ahead afterwards? */
 	static boolean canHold(SubmarineState self, double heading, double seconds, Seabed sea) {
 		Vec3 p = self.pose().position();

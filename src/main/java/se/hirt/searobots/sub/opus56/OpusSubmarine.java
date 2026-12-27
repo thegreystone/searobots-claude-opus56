@@ -18,6 +18,9 @@ public final class OpusSubmarine implements SubmarineController {
 	/** High up we see over most ridges. */
 	static double SEARCH_DEPTH = -50;
 	private static final double ATTACK_SPEED = 8.5;
+	static double CHASE = 8.5;
+	/** How much the approach minds that a damaged hull cannot run as fast: 0 not at all, 1 fully. */
+	static double HURT = 0;
 	private static final double ASTERN = -4;
 	/** Creeping out of a hollow among the shoals. */
 	private static final double WADE_SPEED = 3, WADE_BACK = -2.5;
@@ -44,6 +47,19 @@ public final class OpusSubmarine implements SubmarineController {
 	static double OBLIQUE = 0;
 	/** Minutes after which we stop waiting for that, and how long it takes to come down to the minimum. */
 	static double PATIENCE = 50, HURRY = 40;
+	/** Where we got stuck, while leaving it; and how often we backed up around the anchor lately. */
+	private double[] snag;
+	private Plan breakPlan;
+	private long breakUntil, nextBreak, anchorTick;
+	private double anchorX, anchorY;
+	private int backs;
+	private boolean breaking, sternway;
+	private double exit;
+	private long nextExit;
+	private static final double TURN_SPEED = 3.5;
+	static double SNAGS = 1, SNAG_TIME = 2500;
+	/** Chasing someone who has nothing left to shoot with. */
+	static double FINISH_SPEED = 15, FINISH_LEAD = 1;
 	private static final int MAGAZINE = 8;
 
 	private MatchConfig config;
@@ -163,6 +179,10 @@ public final class OpusSubmarine implements SubmarineController {
 		nextStalk = 0;
 		nextRetreatCheck = 0;
 		cleanTick = Long.MIN_VALUE / 2;
+		snag = null;
+		breakPlan = null;
+		anchorTick = 0;
+		backs = 0;
 	}
 
 	@Override
@@ -295,9 +315,9 @@ public final class OpusSubmarine implements SubmarineController {
 			} else if (disarmed) {
 				status = "FINISH";
 				double t = Geo.clamp(distance / 15, 0, 120);
-				wantHeading = headingTo(me, tick, target.plane.x + target.plane.vx * t * 0.5,
-						target.plane.y + target.plane.vy * t * 0.5);
-				wantSpeed = 12;
+				wantHeading = headingTo(me, tick, target.plane.x + target.plane.vx * t * FINISH_LEAD,
+						target.plane.y + target.plane.vy * t * FINISH_LEAD);
+				wantSpeed = FINISH_SPEED;
 			} else {
 				status = "CLOSE";
 				double t = Geo.clamp(distance / 15, 0, 120);
@@ -308,7 +328,7 @@ public final class OpusSubmarine implements SubmarineController {
 					stalkHeading = stalk(self, direct, safety(tick));
 				}
 				wantHeading = stalkHeading;
-				wantSpeed = ATTACK_SPEED;
+				wantSpeed = attackSpeed(me);
 			}
 		} else {
 			status = "SEARCH";
@@ -358,6 +378,13 @@ public final class OpusSubmarine implements SubmarineController {
 		planPing(in, out, incoming, distance);
 	}
 
+	/** Slow and attentive, unless they are running away: then they have to turn round before they can shoot. */
+	private double attackSpeed(Vec3 me) {
+		double dx = target.plane.x - me.x(), dy = target.plane.y - me.y();
+		double away = (dx * target.plane.vx + dy * target.plane.vy) / Math.max(1, Math.hypot(dx, dy));
+		return ATTACK_SPEED + (CHASE - ATTACK_SPEED) * Geo.clamp((away - 4) / 4, 0, 1);
+	}
+
 	/** How far an enemy torpedo should fall short; less as time runs out. */
 	private double safety(long tick) {
 		return SAFETY + BAIT * Geo.clamp(1 - (tick / 3000.0 - PATIENCE) / HURRY, 0, 1);
@@ -371,12 +398,13 @@ public final class OpusSubmarine implements SubmarineController {
 	private double stalk(SubmarineState self, double direct, double safety) {
 		Vec3 me = self.pose().position();
 		double ex = target.plane.x, ey = target.plane.y, evx = target.plane.vx, evy = target.plane.vy;
-		double best = Double.NEGATIVE_INFINITY, choice = direct;
+		double best = Double.NEGATIVE_INFINITY, choice = direct, cruise = attackSpeed(me);
+		double flight = 15 + HURT * (Helm.topSpeed(self.hp()) - 15);
 		// Whoever is caught bow on needs half a circle before the running starts.
 		double oblique = OBLIQUE * Geo.clamp((3900 - target.distance(me)) / 500, 0, 1);
 		for (int k = 0; k < 24; k++) {
 			double h = direct + (k % 2 == 0 ? 1 : -1) * ((k + 1) / 2) * Geo.TWO_PI / 24;
-			double x = me.x(), y = me.y(), n = self.pose().heading(), v = ATTACK_SPEED;
+			double x = me.x(), y = me.y(), n = self.pose().heading(), v = cruise;
 			double rate = 0.045, time = 24;
 			for (double t = 0; t < time; t += 2) {
 				n += Geo.clamp(Geo.turn(n, h), -2 * rate, 2 * rate);
@@ -385,7 +413,7 @@ public final class OpusSubmarine implements SubmarineController {
 			}
 			double fx = ex + evx * time, fy = ey + evy * time;
 			double facing = Geo.bearing(fx, fy, x, y);
-			double danger = Kinematics.catchMargin(fx, fy, facing, 6, x, y, v * Math.sin(n), v * Math.cos(n), 4, 15);
+			double danger = Kinematics.catchMargin(fx, fy, facing, 6, x, y, v * Math.sin(n), v * Math.cos(n), 4, flight);
 			double chance = Kinematics.catchMargin(x, y, n, v, fx, fy, evx, evy, 1.5, targetTop());
 			double score = Math.min(chance, SURE_SHOT) - 4 * Math.max(0, danger + safety)
 					- 60 * Math.abs(Geo.turn(direct, h)) + oblique * Math.min(1.2, Math.abs(Geo.turn(direct, h))) - 25 * Math.abs(Geo.turn(heading, h));
@@ -450,6 +478,8 @@ public final class OpusSubmarine implements SubmarineController {
 			follow(self, retreat, wantSpeed);
 			return;
 		}
+		if (breakOut(self, tick))
+			return;
 		Heading best = clearest(self, want, wantSpeed, incoming, tick);
 		boolean backing = tick < asternUntil;
 		if (best.ground < 60 && wantSpeed > Kinematics.TIGHT_TURN) {
@@ -462,8 +492,10 @@ public final class OpusSubmarine implements SubmarineController {
 			double here = self.pose().heading();
 			boolean swing = Kinematics.canBack(self, want, sea);
 			if (swing || Kinematics.canBack(self, here, sea)) {
-				if (!backing)
+				if (!backing) {
 					asternUntil = tick + 7500;
+					backs++;
+				}
 				heading = swing ? want : here;
 				speed = ASTERN;
 				depth = self.pose().position().z();
@@ -499,6 +531,89 @@ public final class OpusSubmarine implements SubmarineController {
 		}
 		// Boxed in: slow down to buy time for the turn.
 		speed = best.ground < 12 ? 0 : best.ground < 80 ? Math.min(wantSpeed, 5.5) : wantSpeed;
+	}
+
+	/**
+	 * Notices when we keep nosing into the same dead end, because the route we want looks open but
+	 * is not. Then we leave for good: far away along a way we can really sail.
+	 */
+	private boolean breakOut(SubmarineState self, long tick) {
+		Vec3 me = self.pose().position();
+		if (Math.hypot(me.x() - anchorX, me.y() - anchorY) > 400) {
+			anchorX = me.x();
+			anchorY = me.y();
+			anchorTick = tick;
+			backs = 0;
+		}
+		if (snag == null) {
+			if (SNAGS <= 0 || backs < SNAGS || tick - anchorTick < SNAG_TIME)
+				return false;
+			snag = new double[] {me.x(), me.y()};
+			breakUntil = tick + 30_000;
+			exit = self.pose().heading();
+			nextExit = 0;
+			sternway = self.surgeSpeed() < 0;
+			breakPlan = null;
+			breaking = false;
+			nextBreak = 0;
+			sea.avoid(me.x(), me.y(), 350);
+			searchGoal = null;
+			nextGoal = 0;
+			leg = null;
+		}
+		if (tick > breakUntil || Math.hypot(me.x() - snag[0], me.y() - snag[1]) > 1000) {
+			snag = null;
+			breakPlan = null;
+			backs = 0;
+			anchorTick = tick;
+			return false;
+		}
+		if (tick >= nextBreak) {
+			nextBreak = tick + pace(100);
+			breakPlan = bestPlan(self, heading, List.of(), tick, breakPlan, true, true);
+		}
+		// Setting out takes a way that is clear for long, going on only one that is not failing.
+		breaking = breakPlan.ground >= (breaking ? 45 : 110);
+		if (!breaking)
+			return turnAbout(self, tick);
+		asternUntil = 0;
+		depth = ESCAPE_DEPTH;
+		status = "BREAK";
+		follow(self, breakPlan, 11);
+		return true;
+	}
+
+	/** Turns round in a narrow place, to and fro like a car in a street, until the bow points to open water. */
+	private boolean turnAbout(SubmarineState self, long tick) {
+		Vec3 me = self.pose().position();
+		double now = self.pose().heading();
+		if (tick >= nextExit) {
+			nextExit = tick + 1000;
+			double most = Double.NEGATIVE_INFINITY;
+			double old = exit;
+			for (int k = 0; k < 36; k++) {
+				double h = Geo.wrap(k * Geo.TWO_PI / 36);
+				double score = sea.clear(me.x(), me.y(), h, 800) - 60 * Math.abs(Geo.turn(now, h)) - 60 * Math.abs(Geo.turn(old, h));
+				if (score > most) {
+					most = score;
+					exit = h;
+				}
+			}
+		}
+		if (sea.clear(me.x(), me.y(), exit, 400) < 400)
+			return false;
+		int ahead = Kinematics.room(self, exit, TURN_SPEED, sea), astern = Kinematics.room(self, exit, ASTERN, sea);
+		// Each change of direction costs half a minute, and stopping almost as much.
+		if (sea.boundary(me.x(), me.y()) < 150)
+			sternway = Math.abs(Geo.turn(now, Geo.bearing(me.x(), me.y(), 0, 0))) > Math.PI / 2;
+		else if (sternway ? astern < 18 && ahead > astern : ahead < 22 && astern > ahead)
+			sternway = !sternway;
+		heading = exit;
+		speed = sternway ? ASTERN : TURN_SPEED;
+		depth = Math.max(me.z(), -50);
+		asternUntil = 0;
+		status = "TURN";
+		return true;
 	}
 
 	/** Sets out over the shoals into the next water. */
@@ -800,7 +915,9 @@ public final class OpusSubmarine implements SubmarineController {
 		// A torpedo that has not seen us for a while rarely finds us again.
 		if (e.survival() < Kinematics.NEVER || e.closest() < 130)
 			score += VEIL * Geo.clamp(e.veil() - 8, 0, 32);
-		if (target.valid()) {
+		if (snag != null && incoming.isEmpty()) {
+			score += 0.2 * Math.min(1500, Math.hypot(e.endX() - snag[0], e.endY() - snag[1]));
+		} else if (target.valid()) {
 			// The next salvo comes from the same place: prefer ending up far from it.
 			Vec3 me = self.pose().position();
 			double gained = Math.hypot(e.endX() - target.plane.x, e.endY() - target.plane.y) - target.distance(me);

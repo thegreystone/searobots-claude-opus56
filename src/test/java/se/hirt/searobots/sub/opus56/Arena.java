@@ -82,6 +82,11 @@ public final class Arena {
 		}
 	}
 
+	/** Samples of "true launches, our count", once a minute. */
+	private static final boolean COUNT = Boolean.getBoolean("count");
+	private static final java.util.Set<Object> SEEN = java.util.concurrent.ConcurrentHashMap.newKeySet();
+	static final java.util.concurrent.ConcurrentSkipListMap<String, Integer> COUNTS = new java.util.concurrent.ConcurrentSkipListMap<>();
+
 	static Result play(Supplier<SubmarineController> fa, Supplier<SubmarineController> fb, int game, long seed,
 			int minutes, double traceEvery) {
 		boolean swap = game % 2 == 0;
@@ -103,6 +108,39 @@ public final class Arena {
 				List.of(VehicleConfig.submarine(), VehicleConfig.submarine()), new SimulationListener() {
 					@Override
 					public void onTick(long tick, List<SubmarineSnapshot> subs, List<TorpedoSnapshot> live) {
+						if (COUNT && a instanceof OpusSubmarine o) {
+							for (var t : live) {
+								if (torps.get(t.id()) == null) continue; long age = (tick - torps.get(t.id()).born) / 50;
+								if (tick % 50 == 0 && t.alive() && age >= 225)
+									COUNTS.merge(String.format("HULK %d fuel%s v%d z%d", Math.min(age / 15 * 15, 600), t.fuelRemaining() > 0 ? "+" : "0", Math.round(t.speed() / 3) * 3, Math.round(t.pose().position().z() / 150) * 150), 1, Integer::sum);
+							}
+							for (var k : o.threats.enemy()) {
+								if (tick - k.born > 3000 || !SEEN.add(k))
+									continue;
+								// What is it that we just took for a new enemy torpedo?
+								String what = "nothing";
+								double near = 600;
+								TorpedoSnapshot who = null;
+								for (var t : live) {
+									double d = Math.hypot(t.pose().position().x() - k.plane.x, t.pose().position().y() - k.plane.y);
+									if (d < near && t.alive()) {
+										near = d;
+										who = t;
+									}
+								}
+								if (who != null) {
+									long age = (tick - torps.get(who.id()).born) / 50;
+									what = (who.ownerId() == ia ? "own" : "enemy") + (SEEN.add(game + "/" + seed + "/" + ib + "#" + who.id()) ? " first" : " again")
+											+ (age < 30 ? " <30s" : age < 120 ? " <120s" : age < 235 ? " <235s" : " spent") + " v" + Math.round(who.speed() / 5) * 5;
+								}
+								COUNTS.merge("NEW " + (k.pings > 0 ? "echo " : "heard ") + what + " d<" + (near >= 600 ? "-" : (int) Math.ceil(near / 150) * 150), 1, Integer::sum);
+							}
+						}
+						if (tick % 3000 == 2999 && a instanceof OpusSubmarine o && COUNT) {
+							int truth = (int) torps.values().stream().filter(t -> t.owner == 1).count();
+							COUNTS.merge(truth + " heard " + o.threats.enemyLaunches(), 1, Integer::sum);
+							COUNTS.merge(truth + " sure " + o.threats.confirmed(), 1, Integer::sum);
+						}
 						for (var t : live) {
 							var me = subs.get(t.ownerId());
 							var foe = subs.get(1 - t.ownerId());
@@ -318,6 +356,7 @@ public final class Arena {
 			td += d;
 		}
 		if (bs.length > 1)
+			COUNTS.forEach((k, v) -> real.println("COUNT " + k + " x " + v));
 			real.printf(Locale.ROOT, "TOTAL W%d L%d D%d  score %.1f%%%n", tw, tl, td,
 					100.0 * (tw + 0.5 * td) / Math.max(1, tw + tl + td));
 		pool.shutdown();

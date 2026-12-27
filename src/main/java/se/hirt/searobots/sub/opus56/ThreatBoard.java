@@ -16,6 +16,8 @@ import java.util.List;
 final class ThreatBoard {
 
 	static final double FUEL_SECONDS = 240;
+	/** Seconds a torpedo out of fuel may need to hit the ground. */
+	private static double SINKING = 110;
 	/** What a torpedo makes in a long chase, small corrections included. */
 	private static final double CRUISE = 22.8;
 	/** Average over its first minute, when it still turns and dives a lot. */
@@ -90,7 +92,9 @@ final class ThreatBoard {
 		int pings;
 		/** Pings in a row that found nothing where this torpedo should be. */
 		private int missed;
-		private boolean matched;
+		private boolean matched, counted;
+		/** Out of fuel. It goes on answering pings until it has sunk, and must not pass for a new one. */
+		boolean spent;
 		/** Every echo so far, for fitting a straight line. */
 		private final List<Echo> echoes = new ArrayList<>();
 		/** For one of our interceptors: the torpedo it was sent to meet. */
@@ -271,6 +275,8 @@ final class ThreatBoard {
 	private final List<Track> studied = new ArrayList<>();
 	private long pingTick = -1;
 	private int enemyLaunches;
+	/** Those among them that answered two pings, which leaves little doubt. */
+	private int confirmed;
 	/** Our own position. */
 	private Vec3 here;
 	private final Wake wake = new Wake();
@@ -355,7 +361,7 @@ final class ThreatBoard {
 	/** Takes note of how the torpedoes around us steer. */
 	void study(long now, Vec3 me, double vx, double vy) {
 		for (Track t : tracks) {
-			if (!t.own && t.lastPing == now && t.screenedUntil < 0 && !t.dead())
+			if (!t.own && t.lastPing == now && t.screenedUntil < 0 && !t.spent && !t.dead())
 				habit(t, Math.max(now - 1500, t.born + 150), now, me, vx, vy, FRESH);
 		}
 	}
@@ -365,11 +371,15 @@ final class ThreatBoard {
 		return enemyLaunches;
 	}
 
+	int confirmed() {
+		return confirmed;
+	}
+
 	List<Track> enemy() {
 		var out = new ArrayList<Track>();
 		for (Track t : tracks) {
 			// Hardly confirmed yet practically inside our hull: there is no dodging that, nor is it likely real.
-			if (!t.own && !t.dead() && (t.pings > 2 || here == null || t.distance(here) > 60))
+			if (!t.own && !t.spent && !t.dead() && (t.pings > 2 || here == null || t.distance(here) > 60))
 				out.add(t);
 		}
 		return out;
@@ -379,7 +389,7 @@ final class ThreatBoard {
 	int ownRunning() {
 		int n = 0;
 		for (Track t : tracks) {
-			if (t.own && t.prey == null)
+			if (t.own && t.prey == null && !t.spent)
 				n++;
 		}
 		return n;
@@ -394,12 +404,18 @@ final class ThreatBoard {
 		wake.add(tick, me, in.groundVelocity());
 		for (Track t : tracks) {
 			t.matched = false;
-			if (t.own)
+			t.spent = t.fuelLeft(tick) < -15;
+			if (t.fuelLeft(tick) < 0) {
+				double drag = 1 - 0.0075 * Math.hypot(t.plane.vx, t.plane.vy) * dt;
+				t.plane.vx *= drag;
+				t.plane.vy *= drag;
+			} else if (t.own) {
 				steerOwn(t, target, tick, dt);
+			}
 			t.plane.predict(dt);
 			t.depth.predict(dt);
 			t.depth.pos = Geo.clamp(t.depth.pos, -600, 0);
-			if (!t.own && (t.pings < 2 || tick - t.lastHeard > 350))
+			if (!t.own && t.fuelLeft(tick) > 0 && (t.pings < 2 || tick - t.lastHeard > 350))
 				chase(t, me);
 		}
 		for (ExplosionEvent e : in.explosionEvents())
@@ -414,7 +430,7 @@ final class ThreatBoard {
 			}
 		}
 		tracks.removeIf(t -> {
-			if (t.fuelLeft(tick) < -15)
+			if (t.fuelLeft(tick) < -SINKING)
 				return true;
 			// Next to us nothing can hide from a ping. Most likely it was one of our own interceptors.
 			if (!t.own && t.missed > (t.pings < 3 ? 0 : 1) && t.distance(me) < 150) {
@@ -430,7 +446,7 @@ final class ThreatBoard {
 				ghosts.add(t);
 			return lost;
 		});
-		ghosts.removeIf(t -> t.fuelLeft(tick) < -15);
+		ghosts.removeIf(t -> t.fuelLeft(tick) < -SINKING);
 	}
 
 	/** Registers a new enemy torpedo, unless it is one we had merely lost sight of. */
@@ -445,6 +461,7 @@ final class ThreatBoard {
 			ghosts.remove(old);
 			t.born = old.born;
 			t.headStart = old.headStart;
+			t.counted = old.counted;
 		} else {
 			enemyLaunches++;
 		}
@@ -584,13 +601,16 @@ final class ThreatBoard {
 		}
 	}
 
-	private static void absorb(Track t, Echo e, long tick) {
+	private void absorb(Track t, Echo e, long tick) {
 		t.plane.fix(e.x, e.y, e.bearing, e.sr, e.sc);
 		t.plane.limitSpeed(24.5);
 		t.depth.update(e.z, Math.max(0.6, 0.021 * e.range));
 		t.depth.rate = Geo.clamp(t.depth.rate, -12, 12);
 		t.lastPing = t.lastHeard = tick;
-		t.pings++;
+		if (++t.pings == 2 && !t.own && !t.counted) {
+			t.counted = true;
+			confirmed++;
+		}
 		t.echoes.add(e);
 		t.missed = 0;
 	}
