@@ -21,6 +21,10 @@ final class TargetTracker {
 	private double lastBearing = Double.NaN;
 	private double lastExcess;
 	private SonarContact claimed;
+	/** Where it has been lying since when, as far as echoes can tell. */
+	private double anchorX, anchorY;
+	private int anchorEchoes;
+	private long anchorTick;
 
 	void update(SubmarineInput in) {
 		long tick = in.tick();
@@ -88,6 +92,16 @@ final class TargetTracker {
 			depth.rate = Geo.clamp(depth.rate, -4, 4);
 		}
 		plane.limitSpeed(MAX_SPEED);
+		if (anchorEchoes == 0 || Math.hypot(x - anchorX, y - anchorY) > 45 + 0.025 * c.range()) {
+			anchorX = x;
+			anchorY = y;
+			anchorTick = tick;
+			anchorEchoes = 1;
+		} else {
+			anchorEchoes++;
+			anchorX += (x - anchorX) / Math.min(anchorEchoes, 12);
+			anchorY += (y - anchorY) / Math.min(anchorEchoes, 12);
+		}
 		valid = true;
 		ranged = true;
 		lastPing = lastHeard = tick;
@@ -154,6 +168,11 @@ final class TargetTracker {
 
 	double secondsSincePing(long tick) {
 		return (tick - lastPing) / 50.0;
+	}
+
+	/** Seconds over which its echoes have not moved: aground, or lying in wait. */
+	double secondsStill() {
+		return anchorEchoes < 5 ? 0 : (lastPing - anchorTick) / 50.0;
 	}
 
 	double lastBearing() {

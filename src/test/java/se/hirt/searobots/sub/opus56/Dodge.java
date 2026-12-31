@@ -284,6 +284,14 @@ public final class Dodge {
 	}
 
 	public static void main(String[] a) throws Exception {
+		// -Dset=FIELD=value,...: tweak tunables of the submarine
+		for (String kv : System.getProperty("set", "").split(",")) {
+			if (kv.isEmpty())
+				continue;
+			var f = OpusSubmarine.class.getDeclaredField(kv.substring(0, kv.indexOf('=')));
+			f.setAccessible(true);
+			f.setDouble(null, Double.parseDouble(kv.substring(kv.indexOf('=') + 1)));
+		}
 		PrintStream real = System.out;
 		System.setOut(new PrintStream(OutputStream.nullOutputStream()));
 		if (a.length > 3) {

@@ -16,6 +16,12 @@ import se.hirt.searobots.api.Vec3;
  */
 final class OpusTorpedo implements TorpedoController {
 
+	/** How far we swing off course to spoil the aim of interceptors (radians). */
+	static double JINK = 0.15;
+	/** Seconds before impact at which that starts, and the fuel it takes to spare (s). */
+	static double STEPS = 85, THRIFT = 10;
+	private long nextStep;
+	private int side;
 	private static final double CRUISE = 22.8;
 	private static final double SURFACE_LIMIT = -4.0;
 	private static final double HALF_NOSE = 2.5;
@@ -74,7 +80,8 @@ final class OpusTorpedo implements TorpedoController {
 		owner.predict(dt);
 
 		output.setThrottle(1.0);
-		output.activeSonarPing();
+		if (mission.kind() != Mission.Kind.HUNT || (input.tick() - launchTick) * dt >= OpusSubmarine.SILENT)
+			output.activeSonarPing();
 		switch (mission.kind()) {
 		case SCREEN -> {
 			screen(input, output);
@@ -166,6 +173,23 @@ final class OpusTorpedo implements TorpedoController {
 	}
 
 	/**
+	 * An interceptor lies in wait where our path would have taken us, had we kept to it. So on the
+	 * last stretch we step to one side or the other every now and then, at no great cost in speed.
+	 */
+	private double sidestep(TorpedoInput input, Vec3 me, double left) {
+		long tick = input.tick();
+		if (left > STEPS || input.fuelRemaining() < left + THRIFT)
+			return 0;
+		if (tick >= nextStep) {
+			// Nothing else in here depends on chance; where we are to the millimetre will do.
+			long dice = Double.doubleToLongBits(me.x() * 31 + me.y()) * 0x9E3779B97F4A7C15L;
+			side = side == 0 ? (dice >>> 63 == 0 ? 1 : -1) : -side;
+			nextStep = tick + 350 + (dice >>> 33) % 500;
+		}
+		return JINK * side * Geo.clamp((left - 10) / 6, 0, 1);
+	}
+
+	/**
 	 * Distance to the nearest submarine we must not blow up along with the pursuer: measured if we
 	 * have heard one lately, otherwise reckoned from its course at launch.
 	 */
@@ -252,7 +276,7 @@ final class OpusTorpedo implements TorpedoController {
 			nextDetour = input.tick() + 10;
 			detour = detour(me, pose.heading(), Math.tan(Geo.clamp(pose.pitch(), -0.7, 0.7)), heading, flat);
 		}
-		heading = Geo.wrap(heading + detour);
+		heading = Geo.wrap(heading + detour + sidestep(input, me, t));
 		double sink = ground.z() - input.speed() * Math.sin(pose.pitch());
 		double pitch = Math.atan2(aimZ - me.z() - sink * Math.min(t, 20), Math.max(flat, 5));
 		pitch = Geo.clamp(pitch, -0.8, 0.8);
